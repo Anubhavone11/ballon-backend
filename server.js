@@ -10,6 +10,11 @@ const { createClient } = require('redis');
 const rateLimit = require('express-rate-limit');
 const { RedisStore } = require('rate-limit-redis');
 
+// Models & Utils for Daily Order Slots
+const City = require('./models/City');
+const CityDailySlot = require('./models/CityDailySlot');
+const { toISTDateString } = require('./utils/slotManager');
+
 // Route Imports
 const shoppingCartRoutes = require('./routes/shoppingcart');
 const personalizationRoutes = require('./routes/personalization');
@@ -349,6 +354,110 @@ async function startServer() {
     app.use('/api/bookings', bookingRoutes);
     app.use('/api/voice-gateway', voiceRoutes);
     app.use('/api/chat', chatRoutes);
+
+    // ─── Per-City, Per-Day Order Slot Routes (Public + Admin) ────────────────
+    app.get('/api/slots/availability', async (req, res) => {
+      res.set('Cache-Control', 'no-store');
+      try {
+        const cityName = String(req.query.city || '').trim();
+        if (!cityName) {
+          return res.status(400).json({ success: false, message: 'City is required' });
+        }
+
+        const safeCity = cityName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const cityDoc = await City.findOne({ name: new RegExp(`^${safeCity}$`, 'i') }).lean();
+        if (!cityDoc) {
+          return res.json({ success: true, isBookingOpen: true, defaultLimit: 10, dates: {} });
+        }
+
+        const todayStr = toISTDateString(new Date());
+        const slots = await CityDailySlot.find({
+          city: cityDoc.name,
+          date: { $gte: todayStr },
+        }).lean();
+
+        const dates = {};
+        for (const s of slots) {
+          dates[s.date] = {
+            maxSlots: s.maxSlots,
+            bookedCount: s.bookedCount,
+            remaining: Math.max(0, s.maxSlots - s.bookedCount),
+            isClosed: s.isClosed,
+          };
+        }
+
+        return res.json({
+          success: true,
+          city: cityDoc.name,
+          isBookingOpen: cityDoc.isBookingOpen !== false,
+          defaultLimit: cityDoc.dailyOrderLimit ?? 10,
+          dates,
+        });
+      } catch (err) {
+        return res.status(500).json({ success: false, message: err.message });
+      }
+    });
+
+    app.put('/api/admin/slots', async (req, res) => {
+      try {
+        const { city, date, maxSlots, isClosed } = req.body;
+        if (!city || !date) {
+          return res.status(400).json({ success: false, message: 'City and date (YYYY-MM-DD) are required' });
+        }
+
+        const safeCity = String(city).trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const cityDoc = await City.findOne({ name: new RegExp(`^${safeCity}$`, 'i') });
+        if (!cityDoc) {
+          return res.status(404).json({ success: false, message: 'City not found' });
+        }
+
+        const update = {};
+        if (typeof maxSlots === 'number' && maxSlots >= 0) update.maxSlots = maxSlots;
+        if (typeof isClosed === 'boolean') update.isClosed = isClosed;
+
+        const slot = await CityDailySlot.findOneAndUpdate(
+          { city: cityDoc.name, date },
+          {
+            $set: update,
+            $setOnInsert: {
+              bookedCount: 0,
+              ...(update.maxSlots === undefined ? { maxSlots: cityDoc.dailyOrderLimit ?? 10 } : {}),
+              ...(update.isClosed === undefined ? { isClosed: false } : {}),
+            },
+          },
+          { upsert: true, new: true }
+        );
+
+        return res.json({ success: true, slot });
+      } catch (err) {
+        return res.status(500).json({ success: false, message: err.message });
+      }
+    });
+
+    app.patch('/api/admin/cities/:id/slot-settings', async (req, res) => {
+      try {
+        const { dailyOrderLimit, isBookingOpen } = req.body;
+        const update = {};
+        if (typeof dailyOrderLimit === 'number' && dailyOrderLimit >= 0) update.dailyOrderLimit = dailyOrderLimit;
+        if (typeof isBookingOpen === 'boolean') update.isBookingOpen = isBookingOpen;
+
+        const city = await City.findByIdAndUpdate(req.params.id, { $set: update }, { new: true });
+        if (!city) {
+          return res.status(404).json({ success: false, message: 'City not found' });
+        }
+
+        // Invalidate cached /api/cities responses if Redis is connected
+        if (redisClient.isReady) {
+          const keys = await redisClient.keys('cache:/api/cities*').catch(() => []);
+          if (keys.length) await redisClient.del(keys).catch(() => {});
+        }
+
+        return res.json({ success: true, city });
+      } catch (err) {
+        return res.status(500).json({ success: false, message: err.message });
+      }
+    });
+    app.use('/api/addon-categories', require('./routes/addonCategoryRoutes'));
 
     // Original catch-all mount for subCategoryRoutes (must stay LAST among /api routes)
     app.use('/api', subCategoryRoutes);

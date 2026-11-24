@@ -7,6 +7,7 @@ const Seller = require('../models/Seller');
 const Product = require('../models/Product');
 const commissionController = require('./commissionController');
 const validateSchedule = require('../utils/validateSchedule');
+const { reserveCitySlot, releaseCitySlot } = require('../utils/slotManager');
 const { emit } = require('../notifications');
 const {
   sendOrderConfirmationEmail,
@@ -138,6 +139,18 @@ const findOrderByPhonePeIds = (...ids) => {
   });
 };
 
+// Marks an unpaid order as failed and releases its reserved city/day slot
+const markOrderFailedAndReleaseSlot = async (orderId) => {
+  const failedOrder = await Order.findOneAndUpdate(
+    { _id: orderId, paymentStatus: 'pending' },
+    { $set: { paymentStatus: 'failed', slotReserved: false } },
+    { new: false }
+  );
+  if (failedOrder?.slotReserved && failedOrder.address?.city && failedOrder.scheduledDelivery) {
+    await releaseCitySlot(failedOrder.address.city, failedOrder.scheduledDelivery);
+  }
+};
+
 // Amount PhonePe says was paid (in paise) vs what this order expects
 const amountMatches = (order, paidPaise) => {
   const paid = Number(paidPaise);
@@ -265,10 +278,42 @@ async function initiatePayment(body) {
       if (!['pending', 'failed', 'processing'].includes(order.paymentStatus)) {
         return { status: 409, body: { success: false, message: 'This order can no longer be paid. Please place a new order.' } };
       }
+
+      // If previous attempt failed and released its slot, re-claim a slot before retrying
+      if (!order.slotReserved && order.scheduledDelivery && order.address?.city) {
+        try {
+          await reserveCitySlot(order.address.city, order.scheduledDelivery);
+          await Order.updateOne({ _id: order._id }, { $set: { slotReserved: true } });
+          order.slotReserved = true;
+        } catch (slotErr) {
+          return {
+            status: slotErr.status || 409,
+            body: { success: false, code: slotErr.code, message: slotErr.message },
+          };
+        }
+      }
     } else {
-      const availability = await checkAvailability(cleanedItems);
+      const resolvedAddress =
+        address && typeof address === 'object'
+          ? address
+          : { street: address, city: city || '', pincode: pincode || '', country: country || 'India' };
+
+      const availability = await checkAvailability(cleanedItems, resolvedAddress?.city);
       if (!availability.ok) {
         return { status: availability.status || 409, body: { success: false, message: availability.message } };
+      }
+
+      // Reserve per-city per-day order slot atomically
+      let reservedSlot = null;
+      if (scheduledDelivery && resolvedAddress?.city) {
+        try {
+          reservedSlot = await reserveCitySlot(resolvedAddress.city, scheduledDelivery);
+        } catch (slotErr) {
+          return {
+            status: slotErr.status || 409,
+            body: { success: false, code: slotErr.code, message: slotErr.message },
+          };
+        }
       }
 
       let customOrderId;
@@ -286,10 +331,7 @@ async function initiatePayment(body) {
         customerName,
         email: cleanEmail,
         phone,
-        address:
-          address && typeof address === 'object'
-            ? address
-            : { street: address, city: city || '', pincode: pincode || '', country: country || 'India' },
+        address: resolvedAddress,
         items: cleanedItems,
         addOns: cleanedAddOns,
         totalAmount: Number(finalTotal) || payAmount,
@@ -304,12 +346,14 @@ async function initiatePayment(body) {
         couponCode: couponCode || undefined,
         scheduledDelivery: scheduledDelivery ? new Date(scheduledDelivery) : null,
         idempotencyKey: key || undefined,
+        slotReserved: Boolean(reservedSlot),
       });
 
       try {
         order = await doc.save();
         console.log(`[createPhonePeOrder] Pending order created: ${customOrderId}`);
       } catch (saveErr) {
+        if (reservedSlot) await releaseCitySlot(reservedSlot.city, scheduledDelivery);
         // Two identical requests raced: the unique index stopped the second one
         if (key && saveErr && saveErr.code === 11000) {
           order = await Order.findOne({ idempotencyKey: key });
@@ -387,7 +431,7 @@ async function initiatePayment(body) {
     }
 
     console.error('PhonePe payment initiation failed:', result);
-    await Order.updateOne({ _id: order._id, paymentStatus: 'pending' }, { $set: { paymentStatus: 'failed' } });
+    await markOrderFailedAndReleaseSlot(order._id);
     return {
       status: 502,
       body: {
@@ -463,6 +507,16 @@ const processOrderPayment = async (order, phonepeOrderId, req) => {
         );
       }
       return current || order;
+    }
+
+    // Edge case: if webhook arrived after order had previously been marked 'failed' (and slot was released), re-claim the slot
+    if (!claimed.slotReserved && claimed.address?.city && claimed.scheduledDelivery) {
+      try {
+        await reserveCitySlot(claimed.address.city, claimed.scheduledDelivery);
+        await Order.updateOne({ _id: claimed._id }, { $set: { slotReserved: true } });
+      } catch (slotErr) {
+        console.warn(`[processOrderPayment] Could not re-claim slot for ${claimed.customOrderId}:`, slotErr.message);
+      }
     }
 
     console.log(`[processOrderPayment] Order ${claimed.customOrderId} marked ${targetStatus}`);
@@ -606,7 +660,7 @@ exports.phonePeWebhook = async (req, res) => {
       const order = await findOrderByPhonePeIds(merchantOrderId, phonepeOrderId);
       if (order) {
         // Only an unpaid order can become "failed": a failed attempt must never undo a paid order
-        await Order.updateOne({ _id: order._id, paymentStatus: 'pending' }, { $set: { paymentStatus: 'failed' } });
+        await markOrderFailedAndReleaseSlot(order._id);
       }
       return res.status(200).json({ success: true, message: 'Payment failed event received' });
     }
@@ -721,7 +775,7 @@ exports.getPhonePeStatus = async (req, res) => {
     }
 
     if (state === 'FAILED' && order) {
-      await Order.updateOne({ _id: order._id, paymentStatus: 'pending' }, { $set: { paymentStatus: 'failed' } });
+      await markOrderFailedAndReleaseSlot(order._id);
     }
 
     return res.json({

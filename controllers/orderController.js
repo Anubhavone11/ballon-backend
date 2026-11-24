@@ -2,9 +2,11 @@ const Order = require('../models/Order');
 const Counter = require('../models/Counter');
 const Seller = require('../models/Seller');
 const Product = require('../models/Product');
+const City = require('../models/City');
 const commissionController = require('./commissionController');
 const { emit } = require('../notifications'); // notification system
 const validateSchedule = require('../utils/validateSchedule');
+const { reserveCitySlot, releaseCitySlot } = require('../utils/slotManager');
 const nodemailer = require('nodemailer');
 const axios = require('axios');
 const fs = require('fs').promises;
@@ -70,6 +72,16 @@ const deleteOrder = async (req, res) => {
 
     if (!deletedOrder) {
       return res.status(404).json({ success: false, message: 'Order not found.' });
+    }
+
+    // Release reserved slot if this active order held one
+    if (
+      deletedOrder.slotReserved &&
+      deletedOrder.orderStatus !== 'cancelled' &&
+      deletedOrder.address?.city &&
+      deletedOrder.scheduledDelivery
+    ) {
+      await releaseCitySlot(deletedOrder.address.city, deletedOrder.scheduledDelivery);
     }
 
     // Keep orders.json backup in sync
@@ -299,9 +311,21 @@ const MAX_LINE_ITEMS = 20;   // different packages in one order
 const MAX_QTY_PER_ITEM = 10; // quantity of one package
 const OBJECT_ID_RE = /^[a-f\d]{24}$/i;
 
-// WARNING: while this is false, prices come from the browser and can be edited by a customer.
-// Set to true once your database prices match what customers see.
-const ENFORCE_DB_PRICES = false;
+// City-specific pricing (cityPrices) is resolved below, so DB prices can be enforced safely.
+const ENFORCE_DB_PRICES = true;
+
+// Resolves effective price for a product in a given city (cityPrices override -> base price)
+const getEffectiveProductPrice = (product, cityIdStr) => {
+  if (cityIdStr && Array.isArray(product.cityPrices) && product.cityPrices.length > 0) {
+    const cityOverride = product.cityPrices.find(
+      (cp) => cp && cp.city && String(cp.city) === cityIdStr
+    );
+    if (cityOverride && Number.isFinite(Number(cityOverride.price))) {
+      return Number(cityOverride.price);
+    }
+  }
+  return Number(product.price);
+};
 
 // Validates every line, merges duplicates of the same product, caps sizes.
 const sanitizeItems = (rawItems) => {
@@ -346,14 +370,24 @@ const sanitizeItems = (rawItems) => {
   return { items: list };
 };
 
-// One DB round trip for all products: exists, active, in stock, enough quantity.
-const checkAvailability = async (items) => {
+// One DB round trip for all products: exists, active, in stock, enough quantity, city availability & city price.
+const checkAvailability = async (items, cityName = '') => {
   const ids = items.filter((i) => i.productId).map((i) => i.productId);
   if (!ids.length) return { ok: true, products: new Map() };
 
-  const products = await Product.find({ _id: { $in: ids } })
-    .select('name price stock inStock isActive')
-    .lean();
+  const cleanCityName = String(cityName || '').trim();
+  const [products, cityDoc] = await Promise.all([
+    Product.find({ _id: { $in: ids } })
+      .select('name price stock inStock isActive cities cityPrices')
+      .lean(),
+    cleanCityName
+      ? City.findOne({ name: new RegExp(`^${cleanCityName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') })
+          .select('_id name')
+          .lean()
+      : Promise.resolve(null),
+  ]);
+
+  const cityIdStr = cityDoc ? String(cityDoc._id) : null;
   const byId = new Map(products.map((p) => [String(p._id), p]));
 
   for (const item of items) {
@@ -367,6 +401,16 @@ const checkAvailability = async (items) => {
         message: `"${item.name}" is no longer available. Please remove it and try again.`,
       };
     }
+    if (cityIdStr && Array.isArray(p.cities) && p.cities.length > 0) {
+      const availableInCity = p.cities.some((cId) => String(cId) === cityIdStr);
+      if (!availableInCity) {
+        return {
+          ok: false,
+          status: 409,
+          message: `"${item.name}" is not available in ${cityDoc.name}. Please remove it and try again.`,
+        };
+      }
+    }
     if (p.inStock === false || p.stock === 0) {
       return { ok: false, status: 409, message: `"${item.name}" is fully booked right now.` };
     }
@@ -377,8 +421,12 @@ const checkAvailability = async (items) => {
         message: `Only ${p.stock} of "${item.name}" ${p.stock === 1 ? 'is' : 'are'} available.`,
       };
     }
-    if (Number.isFinite(Number(p.price)) && Math.abs(Number(p.price) - item.price) > 0.5) {
-      console.warn(`[Order] Price mismatch for ${item.productId}: client=${item.price} db=${p.price}`);
+
+    const expectedPrice = getEffectiveProductPrice(p, cityIdStr);
+    if (Number.isFinite(expectedPrice) && Math.abs(expectedPrice - item.price) > 0.5) {
+      console.warn(
+        `[Order] Price mismatch for ${item.productId} (city=${cleanCityName || 'default'}): client=${item.price} db=${expectedPrice}`
+      );
       if (ENFORCE_DB_PRICES) {
         return {
           ok: false,
@@ -541,8 +589,8 @@ const createOrder = async (req, res) => {
       processedScheduledDelivery = new Date(scheduledDelivery);
     }
 
-    // 4) Check every package is bookable
-    const availability = await checkAvailability(cleanedItems);
+    // 4) Check every package is bookable in the selected city with accurate city price
+    const availability = await checkAvailability(cleanedItems, address?.city);
     if (!availability.ok) {
       return res.status(availability.status || 409).json({ success: false, message: availability.message });
     }
@@ -582,18 +630,35 @@ const createOrder = async (req, res) => {
 
     await newOrder.validate();
 
+    // 5b) Reserve per-city per-day order slot atomically
+    let reservedSlot = null;
+    if (processedScheduledDelivery && address?.city) {
+      try {
+        reservedSlot = await reserveCitySlot(address.city, processedScheduledDelivery);
+        newOrder.slotReserved = true;
+      } catch (slotErr) {
+        return res.status(slotErr.status || 409).json({
+          success: false,
+          code: slotErr.code,
+          message: slotErr.message,
+        });
+      }
+    }
+
     // 6) Reserve stock for all packages atomically
     const stock = await reserveStock(cleanedItems, availability.products);
     if (!stock.ok) {
+      if (reservedSlot) await releaseCitySlot(reservedSlot.city, processedScheduledDelivery);
       return res.status(409).json({ success: false, message: stock.message });
     }
 
-    // 7) Save; if saving fails, give the stock back
+    // 7) Save; if saving fails, give the stock and slot back
     let savedOrder;
     try {
       savedOrder = await newOrder.save();
     } catch (saveErr) {
       await releaseStock(stock.reserved);
+      if (reservedSlot) await releaseCitySlot(reservedSlot.city, processedScheduledDelivery);
       // Two identical requests raced: the unique index stopped the second one
       if (idemKey && saveErr && saveErr.code === 11000) {
         const existing = await Order.findOne({ idempotencyKey: idemKey });
@@ -681,6 +746,18 @@ const updateOrderStatus = async (req, res) => {
     const updates = {};
     if (orderStatus) updates.orderStatus = orderStatus;
     if (paymentStatus) updates.paymentStatus = paymentStatus;
+
+    // Release slot if admin changes status directly to cancelled via this endpoint
+    if (
+      orderStatus === 'cancelled' &&
+      existingOrder.orderStatus !== 'cancelled' &&
+      existingOrder.slotReserved &&
+      existingOrder.address?.city &&
+      existingOrder.scheduledDelivery
+    ) {
+      await releaseCitySlot(existingOrder.address.city, existingOrder.scheduledDelivery);
+      updates.slotReserved = false;
+    }
 
     const updatedOrder = await Order.findByIdAndUpdate(
       id,
@@ -773,6 +850,11 @@ const cancelOrderCore = async (order, { reason, by, allowed }) => {
   if (!cancelled) return null;
 
   await restoreStock(cancelled.items);
+
+  if (cancelled.slotReserved && cancelled.address?.city && cancelled.scheduledDelivery) {
+    await releaseCitySlot(cancelled.address.city, cancelled.scheduledDelivery);
+    await Order.updateOne({ _id: cancelled._id }, { $set: { slotReserved: false } });
+  }
 
   if (cancelled.sellerToken && typeof commissionController.cancelCommissionEntry === 'function') {
     try {
