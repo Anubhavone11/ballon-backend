@@ -433,7 +433,7 @@ async function startServer() {
         return res.status(500).json({ success: false, message: err.message });
       }
     });
-
+  app.use('/api/admin/broadcast', require('./routes/adminCampaignRoutes'));
     app.patch('/api/admin/cities/:id/slot-settings', async (req, res) => {
       try {
         const { dailyOrderLimit, isBookingOpen } = req.body;
