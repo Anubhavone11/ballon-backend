@@ -4,55 +4,104 @@ const User = require('../models/User');
 const Cart = require('../models/Cart');
 const ActivityLog = require('../models/ActivityLog');
 const { sendWebPushToDoc } = require('../notifications/webPush');
-const { log } = require('../utils/pushLog');
 
-const CHECKOUT_DELAY_MIN = 15;   // checkout started, no order after this long
-const CART_DELAY_MIN = 30;       // item in cart, no activity after this long
-const MAX_AGE_HOURS = 24;        // don't remind about anything older than this
+const CHECKOUT_DELAY_MIN = Number(process.env.CHECKOUT_DELAY_MIN) || 15;
+const CART_DELAY_MIN = Number(process.env.CART_DELAY_MIN) || 30;
+// Minimum gap between two reminders of the same kind to the same user.
+// Set REMINDER_COOLDOWN_MIN=0 in .env while testing.
+const COOLDOWN_MIN =
+  process.env.REMINDER_COOLDOWN_MIN !== undefined ? Number(process.env.REMINDER_COOLDOWN_MIN) : 60;
+const MAX_AGE_HOURS = 24;
 
 const ago = (min) => new Date(Date.now() - min * 60 * 1000);
+const rlog = (msg, data) =>
+  console.log(`[REMINDER] ${new Date().toISOString()} ${msg}`, data ? JSON.stringify(data) : '');
 
 async function sendTo(user, opts) {
   try {
-    return await sendWebPushToDoc(User, user, opts);
+    const r = await sendWebPushToDoc(User, user, opts);
+    rlog(`📨 push attempted (${opts.tag})`, {
+      user: String(user._id),
+      subscriptions: (user.webPushSubscriptions || []).length,
+      sent: r?.sent,
+      failed: r?.failed,
+    });
+    if (!(user.webPushSubscriptions || []).length) {
+      rlog('⚠ user has NO push subscription, nothing delivered', { user: String(user._id) });
+    }
+    return r;
   } catch (e) {
-    log('abandoned:send-error', { msg: e.message }, 'error');
+    console.error('[REMINDER] send error:', e.message);
   }
 }
 
 // ---------------- Abandoned checkout ----------------
 async function processAbandonedCheckouts() {
-  const started = await ActivityLog.aggregate([
+  // Latest unreminded checkout start per user; delay counts from the LAST visit.
+  const pending = await ActivityLog.aggregate([
     {
       $match: {
         action: 'checkout_started',
         user: { $ne: null },
         reminderSent: { $ne: true },
-        createdAt: { $lte: ago(CHECKOUT_DELAY_MIN), $gte: ago(MAX_AGE_HOURS * 60) },
+        createdAt: { $gte: ago(MAX_AGE_HOURS * 60) },
       },
     },
-    { $sort: { createdAt: -1 } },
-    { $group: { _id: '$user', startedAt: { $first: '$createdAt' } } },
+    { $group: { _id: '$user', lastAt: { $max: '$createdAt' } } },
   ]);
 
-  for (const row of started) {
-    // Did they complete an order after starting checkout?
+  const due = pending.filter((p) => p.lastAt <= ago(CHECKOUT_DELAY_MIN));
+  rlog('checkout scan', { waitingUsers: pending.length, dueNow: due.length, delayMin: CHECKOUT_DELAY_MIN });
+
+  for (const row of due) {
+    const uid = String(row._id);
+
+    if (COOLDOWN_MIN > 0) {
+      const recent = await ActivityLog.exists({
+        user: row._id,
+        action: 'checkout_started',
+        reminderSent: true,
+        updatedAt: { $gte: ago(COOLDOWN_MIN) },
+      });
+      if (recent) {
+        rlog('checkout skip: cooldown active', { user: uid });
+        continue;
+      }
+    }
+
     const completed = await ActivityLog.exists({
       user: row._id,
       action: 'checkout_completed',
-      createdAt: { $gte: row.startedAt },
+      createdAt: { $gte: row.lastAt },
     });
 
-    // Claim all pending logs for this user (prevents double-send if 2 instances run)
+    // Claim only logs up to lastAt, so a newer visit stays pending
     const claim = await ActivityLog.updateMany(
-      { user: row._id, action: 'checkout_started', reminderSent: { $ne: true } },
+      {
+        user: row._id,
+        action: 'checkout_started',
+        reminderSent: { $ne: true },
+        createdAt: { $lte: row.lastAt },
+      },
       { $set: { reminderSent: true } }
     );
-    if (completed || !claim.modifiedCount) continue;
+
+    if (completed) {
+      rlog('checkout skip: user already ordered', { user: uid });
+      continue;
+    }
+    if (!claim.modifiedCount) {
+      rlog('checkout skip: already claimed', { user: uid });
+      continue;
+    }
 
     const user = await User.findById(row._id).select('name webPushSubscriptions').lean();
-    if (!user) continue;
+    if (!user) {
+      rlog('checkout skip: user not found', { user: uid });
+      continue;
+    }
 
+    rlog('checkout → sending reminder', { user: uid, name: user.name });
     await sendTo(user, {
       title: 'You left something behind 🛒',
       body: 'Your order is almost done. Complete your checkout before it sells out!',
@@ -67,32 +116,51 @@ async function processAbandonedCarts() {
   const carts = await Cart.find({
     'items.0': { $exists: true },
     reminderSent: { $ne: true },
-    updatedAt: { $lte: ago(CART_DELAY_MIN), $gte: ago(MAX_AGE_HOURS * 60) },
+    lastActivityAt: { $lte: ago(CART_DELAY_MIN), $gte: ago(MAX_AGE_HOURS * 60) },
   }).lean();
 
+  rlog('cart scan', { dueNow: carts.length, delayMin: CART_DELAY_MIN });
+
   for (const cart of carts) {
-    // Claim it (timestamps:false so updatedAt isn't bumped)
-    const claimed = await Cart.findOneAndUpdate(
-      { _id: cart._id, reminderSent: { $ne: true } },
-      { $set: { reminderSent: true } },
-      { timestamps: false }
-    );
-    if (!claimed) continue;
+    const email = cart.userId;
 
-    const user = await User.findOne({ email: cart.userId })
+    if (COOLDOWN_MIN > 0 && cart.lastReminderAt && cart.lastReminderAt > ago(COOLDOWN_MIN)) {
+      rlog('cart skip: cooldown active', { email });
+      continue;
+    }
+
+    const user = await User.findOne({ email })
       .select('name webPushSubscriptions').lean();
-    if (!user) continue;
+    if (!user) {
+      rlog('cart skip: no user with this email', { email });
+      continue;
+    }
 
-    // Skip if they already got a checkout reminder recently
+    // The checkout reminder handles users who recently reached checkout
     const recentCheckout = await ActivityLog.exists({
       user: user._id,
       action: 'checkout_started',
-      createdAt: { $gte: ago(MAX_AGE_HOURS * 60) },
+      createdAt: { $gte: ago(Math.max(COOLDOWN_MIN, CART_DELAY_MIN)) },
     });
-    if (recentCheckout) continue;
+    if (recentCheckout) {
+      rlog('cart skip: recent checkout, checkout reminder covers it', { email });
+      continue;
+    }
+
+    // Claim only if the cart hasn't been touched since we read it
+    const claimed = await Cart.findOneAndUpdate(
+      { _id: cart._id, reminderSent: { $ne: true }, lastActivityAt: cart.lastActivityAt },
+      { $set: { reminderSent: true, lastReminderAt: new Date() } },
+      { timestamps: false }
+    );
+    if (!claimed) {
+      rlog('cart skip: cart changed or already claimed', { email });
+      continue;
+    }
 
     const first = cart.items[0]?.name;
     const more = cart.items.length - 1;
+    rlog('cart → sending reminder', { email, items: cart.items.length });
     await sendTo(user, {
       title: 'Your cart is waiting 🎈',
       body: first
@@ -106,15 +174,17 @@ async function processAbandonedCarts() {
 }
 
 function start() {
-  cron.schedule('*/5 * * * *', async () => {
+  const schedule = process.env.REMINDER_CRON || '*/5 * * * *';
+  cron.schedule(schedule, async () => {
+    rlog('⏱ tick: job running');
     try {
       await processAbandonedCheckouts();
       await processAbandonedCarts();
     } catch (e) {
-      log('abandoned:job-error', { msg: e.message }, 'error');
+      console.error('[REMINDER] job error:', e);
     }
   });
-  log('abandoned:job-started');
+  rlog('job started', { schedule, CHECKOUT_DELAY_MIN, CART_DELAY_MIN, COOLDOWN_MIN });
 }
 
 module.exports = { start };

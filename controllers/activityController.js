@@ -2,6 +2,9 @@
 const User = require('../models/User');
 const ActivityLog = require('../models/ActivityLog');
 
+const tlog = (msg, data) =>
+  console.log(`[TRACK] ${new Date().toISOString()} ${msg}`, data ? JSON.stringify(data) : '');
+
 // ============================================================================
 // 1. EVENT INGESTION (Customer Client Events)
 // ============================================================================
@@ -12,28 +15,31 @@ async function trackCheckoutStarted(req, res) {
     const userId = req.user?.id || req.user?._id || null;
     const { productId, quantity } = req.body;
 
-    await ActivityLog.create({
+    const doc = await ActivityLog.create({
       user: userId,
       action: 'checkout_started',
       product: productId || null,
       metadata: { quantity: Number(quantity) || 1 }
     });
 
+    tlog('checkout_started saved', { logId: doc._id, user: userId || 'GUEST', productId: productId || null });
+    if (!userId) tlog('⚠ checkout_started by GUEST: no reminder possible (user not logged in / req.user missing)');
+
     return res.status(200).json({ success: true, message: 'Checkout start recorded' });
   } catch (err) {
-    console.error('Error logging checkout_started:', err);
+    console.error('[TRACK] Error logging checkout_started:', err);
     return res.status(500).json({ success: false, message: err.message });
   }
 }
+
 // POST /api/activity-tracking/whatsapp-inquiry
-// POST /api/activity/whatsapp-inquiry
 async function trackWhatsAppInquiry(req, res) {
   try {
     const userId = req.user?.id || req.user?._id || null;
     const { productId, productName, city } = req.body;
 
-    await ActivityLog.create({
-      user: userId, // Will now be accepted as null for guests
+    const doc = await ActivityLog.create({
+      user: userId, // null for guests
       action: 'whatsapp_inquiry',
       product: productId || null,
       metadata: {
@@ -43,12 +49,14 @@ async function trackWhatsAppInquiry(req, res) {
       },
     });
 
+    tlog('whatsapp_inquiry saved', { logId: doc._id, user: userId || 'GUEST', productName: productName || null });
     return res.status(200).json({ success: true, message: 'WhatsApp inquiry logged' });
   } catch (err) {
-    console.error('Error logging whatsapp_inquiry:', err);
+    console.error('[TRACK] Error logging whatsapp_inquiry:', err);
     return res.status(500).json({ success: false, message: err.message });
   }
 }
+
 // POST /api/activity-tracking/product-view
 async function trackProductView(req, res) {
   try {
@@ -59,9 +67,9 @@ async function trackProductView(req, res) {
       return res.status(400).json({ success: false, message: 'productId is required' });
     }
 
-    await ActivityLog.create({
+    const doc = await ActivityLog.create({
       user: userId,
-      action: 'product_view', // Matches getMostViewedProducts, getUserProductHistory & getCheckoutFunnel
+      action: 'product_view',
       product: productId,
       metadata: {
         productName: productName || null,
@@ -70,27 +78,30 @@ async function trackProductView(req, res) {
       },
     });
 
+    tlog('product_view saved', { logId: doc._id, user: userId || 'GUEST', productId });
     return res.status(200).json({ success: true, message: 'Product view recorded' });
   } catch (err) {
-    console.error('Error logging product_view:', err);
+    console.error('[TRACK] Error logging product_view:', err);
     return res.status(500).json({ success: false, message: err.message });
   }
 }
+
 // POST /api/activity-tracking/checkout-completed
 async function trackCheckoutCompleted(req, res) {
   try {
     const userId = req.user?.id || req.user?._id || null;
     const { orderId, paymentMethod, amount } = req.body;
 
-    await ActivityLog.create({
+    const doc = await ActivityLog.create({
       user: userId,
       action: 'checkout_completed',
       metadata: { orderId, paymentMethod, amount }
     });
 
+    tlog('checkout_completed saved', { logId: doc._id, user: userId || 'GUEST', orderId: orderId || null });
     return res.status(200).json({ success: true, message: 'Checkout completion recorded' });
   } catch (err) {
-    console.error('Error logging checkout_completed:', err);
+    console.error('[TRACK] Error logging checkout_completed:', err);
     return res.status(500).json({ success: false, message: err.message });
   }
 }
@@ -103,6 +114,7 @@ async function trackCheckoutCompleted(req, res) {
 async function getLoginStatus(req, res) {
   try {
     const latestPerUser = await ActivityLog.aggregate([
+      { $match: { user: { $ne: null } } }, // ignore guest events
       { $sort: { user: 1, createdAt: -1 } },
       { $group: { _id: '$user', lastAction: { $first: '$action' }, lastAt: { $first: '$createdAt' } } },
     ]);
@@ -150,7 +162,7 @@ async function getInactiveUsers(req, res) {
 
   try {
     const latestLogins = await ActivityLog.aggregate([
-      { $match: { action: 'login' } },
+      { $match: { action: 'login', user: { $ne: null } } },
       { $sort: { user: 1, createdAt: -1 } },
       { $group: { _id: '$user', lastLoginAt: { $first: '$createdAt' } } },
       { $match: { lastLoginAt: { $lt: cutoff } } },
@@ -184,7 +196,7 @@ async function getUserActivity(req, res) {
 
   try {
     const logs = await ActivityLog.find({ user: userId })
-      .populate('product', 'name price images slug') // 👈 Ensure product fields are populated
+      .populate('product', 'name price images slug')
       .sort({ createdAt: -1 })
       .skip((page - 1) * limit)
       .limit(limit);
@@ -201,9 +213,9 @@ async function getAllActivity(req, res) {
   const limit = parseInt(req.query.limit, 10) || 50;
 
   try {
-   const logs = await ActivityLog.find({})
+    const logs = await ActivityLog.find({})
       .populate('user', 'name phone email')
-      .populate('product', 'name price images slug') // 👈 Ensure product fields are populated
+      .populate('product', 'name price images slug')
       .sort({ createdAt: -1 })
       .skip((page - 1) * limit)
       .limit(limit);
@@ -215,7 +227,6 @@ async function getAllActivity(req, res) {
 }
 
 // GET /api/activity/products/most-viewed?limit=20
-// GET /api/activity-tracking/products/most-viewed?limit=20
 async function getMostViewedProducts(req, res) {
   const limit = parseInt(req.query.limit, 10) || 10;
 
@@ -227,7 +238,7 @@ async function getMostViewedProducts(req, res) {
       { $limit: limit },
       {
         $lookup: {
-          from: 'products', // your MongoDB collection name for products
+          from: 'products',
           localField: '_id',
           foreignField: '_id',
           as: 'productDetails'
@@ -277,9 +288,9 @@ async function getCheckoutFunnel(req, res) {
 
   try {
     const [viewed, started, completed] = await Promise.all([
-      ActivityLog.distinct('user', { action: 'product_view', createdAt: { $gte: since } }),
-      ActivityLog.distinct('user', { action: 'checkout_started', createdAt: { $gte: since } }),
-      ActivityLog.distinct('user', { action: 'checkout_completed', createdAt: { $gte: since } }),
+      ActivityLog.distinct('user', { action: 'product_view', user: { $ne: null }, createdAt: { $gte: since } }),
+      ActivityLog.distinct('user', { action: 'checkout_started', user: { $ne: null }, createdAt: { $gte: since } }),
+      ActivityLog.distinct('user', { action: 'checkout_completed', user: { $ne: null }, createdAt: { $gte: since } }),
     ]);
 
     res.json({

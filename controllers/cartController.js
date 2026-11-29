@@ -6,6 +6,9 @@ const BestSeller = require('../models/bestSeller');
 const Loved = require('../models/loved');
 const FeaturedProduct = require('../models/FeaturedProduct');
 
+const clog = (msg, data) =>
+  console.log(`[CART] ${new Date().toISOString()} ${msg}`, data ? JSON.stringify(data) : '');
+
 // Helper function to get products from shop.json
 const getProducts = () => {
   try {
@@ -20,23 +23,25 @@ const getProducts = () => {
 
 // Helper function to find product across all collections
 const findProductById = async (productId) => {
-  // Try to find in regular products first
   let product = await Product.findById(productId);
   if (product) return product;
 
-  // Try to find in best sellers
   product = await BestSeller.findById(productId);
   if (product) return product;
 
-  // Try to find in loved products
   product = await Loved.findById(productId);
   if (product) return product;
 
-  // Try to find in featured products
   product = await FeaturedProduct.findById(productId);
   if (product) return product;
 
   return null;
+};
+
+// Marks "user was just active in this cart" so the 30-min reminder timer restarts
+const markCartActive = (cart) => {
+  cart.lastActivityAt = new Date();
+  cart.reminderSent = false;
 };
 
 // Get user's cart
@@ -48,10 +53,19 @@ const getCart = async (req, res) => {
     }
     let cart = await Cart.findOne({ userId });
     if (!cart) {
-      // Create empty cart if it doesn't exist
       cart = new Cart({ userId, items: [] });
       await cart.save();
     }
+
+    // Opening the cart counts as activity (restarts the reminder timer)
+    if (cart.items.length) {
+      await Cart.updateOne(
+        { _id: cart._id },
+        { $set: { lastActivityAt: new Date(), reminderSent: false } },
+        { timestamps: false }
+      );
+    }
+    clog('get cart', { email: userId, items: cart.items.length });
 
     // Fetch latest codAvailable for each item
     const itemsWithCod = await Promise.all(
@@ -84,8 +98,7 @@ const addToCart = async (req, res) => {
       return res.status(400).json({ success: false, message: 'Email is required' });
     }
     const { productId, quantity = 1 } = req.body;
-    
-    // Find product in MongoDB
+
     const product = await findProductById(productId);
     if (!product) {
       return res.status(404).json({ success: false, message: 'Product not found' });
@@ -93,20 +106,16 @@ const addToCart = async (req, res) => {
 
     let cart = await Cart.findOne({ userId });
     if (!cart) {
-      // Create new cart if it doesn't exist
       cart = new Cart({ userId, items: [] });
     }
 
-    // Check if item already exists in cart
-    const existingItemIndex = cart.items.findIndex(item => 
+    const existingItemIndex = cart.items.findIndex(item =>
       item.productId.toString() === productId.toString()
     );
 
     if (existingItemIndex > -1) {
-      // Update quantity if item exists
       cart.items[existingItemIndex].quantity += quantity;
     } else {
-      // Add new item
       cart.items.push({
         productId: productId.toString(),
         quantity,
@@ -118,7 +127,12 @@ const addToCart = async (req, res) => {
       });
     }
 
+    markCartActive(cart);
     await cart.save();
+    clog('add to cart ✔ reminder timer restarted', {
+      email: userId, productId, name: product.name, qty: quantity, items: cart.items.length
+    });
+
     res.json({
       success: true,
       message: 'Item added to cart',
@@ -143,25 +157,28 @@ const updateQuantity = async (req, res) => {
     if (quantity < 1) {
       return res.status(400).json({ success: false, message: 'Quantity must be at least 1' });
     }
-    
-    // Verify product exists across all collections
+
     const product = await findProductById(productId);
     if (!product) {
       return res.status(404).json({ success: false, message: 'Product not found' });
     }
-    
+
     const cart = await Cart.findOne({ userId });
     if (!cart) {
       return res.status(404).json({ success: false, message: 'Cart not found' });
     }
-    const itemIndex = cart.items.findIndex(item => 
+    const itemIndex = cart.items.findIndex(item =>
       item.productId.toString() === productId.toString()
     );
     if (itemIndex === -1) {
       return res.status(404).json({ success: false, message: 'Item not found in cart' });
     }
     cart.items[itemIndex].quantity = quantity;
+
+    markCartActive(cart);
     await cart.save();
+    clog('update quantity ✔ reminder timer restarted', { email: userId, productId, qty: quantity });
+
     res.json({
       success: true,
       message: 'Cart updated',
@@ -187,10 +204,14 @@ const removeFromCart = async (req, res) => {
     if (!cart) {
       return res.status(404).json({ success: false, message: 'Cart not found' });
     }
-    cart.items = cart.items.filter(item => 
+    cart.items = cart.items.filter(item =>
       item.productId.toString() !== productId.toString()
     );
+
+    markCartActive(cart);
     await cart.save();
+    clog('remove from cart ✔', { email: userId, productId, itemsLeft: cart.items.length });
+
     res.json({
       success: true,
       message: 'Item removed from cart',
@@ -216,7 +237,10 @@ const clearCart = async (req, res) => {
       return res.status(404).json({ success: false, message: 'Cart not found' });
     }
     cart.items = [];
+    markCartActive(cart);
     await cart.save();
+    clog('clear cart ✔', { email: userId });
+
     res.json({
       success: true,
       message: 'Cart cleared',
@@ -236,4 +260,4 @@ module.exports = {
   updateQuantity,
   removeFromCart,
   clearCart
-}; 
+};
