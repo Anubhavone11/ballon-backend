@@ -9,7 +9,13 @@ const mongoose = require('mongoose');
 
 const activityLogSchema = new mongoose.Schema(
   {
-    user: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true, index: true },
+    // null for guests (not logged in). Login/logout always have a user.
+    user: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      default: null,
+      index: true,
+    },
 
     action: {
       type: String,
@@ -45,6 +51,10 @@ const activityLogSchema = new mongoose.Schema(
 
     // Only set on 'logout' events - computed from the matching last 'login'.
     sessionDurationMs: { type: Number, default: null },
+
+    // Set to true once an abandoned-checkout push has been sent (or claimed)
+    // for this event, so the reminder job never sends it twice.
+    reminderSent: { type: Boolean, default: false },
   },
   { timestamps: true }
 );
@@ -53,5 +63,7 @@ const activityLogSchema = new mongoose.Schema(
 activityLogSchema.index({ user: 1, createdAt: -1 });
 // Fast "who viewed this product" / "most viewed products" lookups.
 activityLogSchema.index({ product: 1, action: 1, createdAt: -1 });
+// Fast lookup for the abandoned-checkout reminder job.
+activityLogSchema.index({ action: 1, reminderSent: 1, createdAt: 1 });
 
 module.exports = mongoose.model('ActivityLog', activityLogSchema);

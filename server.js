@@ -46,6 +46,7 @@ const addonRoutes = require('./routes/addon');
 const settingsController = require('./controllers/settingsController');
 const { initSocket } = require('./socket/socketSetup');
 const { startMatchmakingSweep } = require('./controllers/Matchmakingsweep');
+const abandonedReminders = require('./workers/abandonedReminders'); // 👈 ADDED
 
 const app = express();
 app.set('trust proxy', 1);
@@ -433,7 +434,9 @@ async function startServer() {
         return res.status(500).json({ success: false, message: err.message });
       }
     });
-  app.use('/api/admin/broadcast', require('./routes/adminCampaignRoutes'));
+
+    app.use('/api/admin/broadcast', require('./routes/adminCampaignRoutes'));
+
     app.patch('/api/admin/cities/:id/slot-settings', async (req, res) => {
       try {
         const { dailyOrderLimit, isBookingOpen } = req.body;
@@ -457,6 +460,7 @@ async function startServer() {
         return res.status(500).json({ success: false, message: err.message });
       }
     });
+
     app.use('/api/addon-categories', require('./routes/addonCategoryRoutes'));
 
     // Original catch-all mount for subCategoryRoutes (must stay LAST among /api routes)
@@ -490,6 +494,13 @@ async function startServer() {
 
     startMatchmakingSweep();
     console.log('Matchmaking sweep job started');
+
+    // 👇 ADDED: abandoned checkout / cart web-push reminders
+    // Set ENABLE_REMINDERS=false in .env to turn it off (e.g. local testing)
+    if (process.env.ENABLE_REMINDERS !== 'false') {
+      abandonedReminders.start();
+      console.log('Abandoned checkout/cart reminder job started');
+    }
 
     // 6. Listen on HTTP Port
     httpServer.listen(PORT, () => {
