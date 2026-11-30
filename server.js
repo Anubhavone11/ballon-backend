@@ -41,6 +41,9 @@ const voiceRoutes = require('./routes/voiceRoutes');
 const chatRoutes = require('./routes/chatRoutes');
 const bannerRoutes = require('./routes/bannerRoutes');
 const addonRoutes = require('./routes/addon');
+// 👇 VENDOR: vendor portal + admin vendor operations
+const vendorPortalRoutes = require('./routes/vendorPortalRoutes');
+const adminVendorOpsRoutes = require('./routes/adminVendorOpsRoutes');
 
 // Controllers & Global Services
 const settingsController = require('./controllers/settingsController');
@@ -120,6 +123,13 @@ const cacheMiddleware = (durationInSeconds = 300) => {
 // ─── JWT Secret Check ────────────────────────────────────────────────────────
 if (!process.env.JWT_SECRET_SELLER) {
   console.error('[FATAL] JWT_SECRET_SELLER is not set in .env');
+  console.error('Generate one with: node -e "console.log(require(\'crypto\').randomBytes(64).toString(\'hex\'))"');
+  process.exit(1);
+}
+
+// 👇 VENDOR: secret used to sign vendor portal tokens (must differ from JWT_SECRET_SELLER)
+if (!process.env.VENDOR_JWT_SECRET) {
+  console.error('[FATAL] VENDOR_JWT_SECRET is not set in .env');
   console.error('Generate one with: node -e "console.log(require(\'crypto\').randomBytes(64).toString(\'hex\'))"');
   process.exit(1);
 }
@@ -436,6 +446,11 @@ async function startServer() {
     });
 
     app.use('/api/admin/broadcast', require('./routes/adminCampaignRoutes'));
+
+    // 👇 VENDOR: vendor portal (username/password logins created by admin) + admin vendor tools
+    app.use('/api/vendor-portal/auth/login', authLimiter);
+    app.use('/api/vendor-portal', vendorPortalRoutes);
+    app.use('/api/admin/vendor-ops', adminVendorOpsRoutes);
 
     app.patch('/api/admin/cities/:id/slot-settings', async (req, res) => {
       try {
