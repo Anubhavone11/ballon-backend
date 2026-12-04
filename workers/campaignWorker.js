@@ -1,6 +1,6 @@
 require('dotenv').config();
 const mongoose = require('mongoose');
-const { Worker } = require('bullmq');
+const { Worker, Queue } = require('bullmq');
 
 const Campaign = require('../models/Campaign');
 const CampaignRecipient = require('../models/CampaignRecipient');
@@ -236,16 +236,77 @@ async function sendWebBatch(job) {
 
 /* ───────────── boot ───────────── */
 
-(async () => {
-  await mongoose.connect(process.env.MONGO_URI || process.env.MONGODB_URI);
+let started = false;
+let workers = [];
+let sweepTimer = null;
+let dispatchQueue = null;
 
-  new Worker('campaign-dispatch', expand, { connection, concurrency: 2 });
-  new Worker('campaign-web', sendWebBatch, { connection, concurrency: 5 });
+// Re-queues campaigns that are stuck (server was down, Redis restarted, job lost).
+// Safe to run repeatedly: expand() claims a campaign atomically, so duplicates do nothing.
+async function recoverStuckCampaigns() {
+  const stuck = await Campaign.find({
+    $or: [
+      { status: 'queued' },
+      { status: 'scheduled', scheduledAt: { $lte: new Date() } },
+    ],
+  }).select('_id').limit(50).lean();
+
+  for (const c of stuck) {
+    await dispatchQueue.add(
+      'dispatch',
+      { campaignId: String(c._id) },
+      { jobId: `recover_${c._id}`, removeOnComplete: true, removeOnFail: true }
+    );
+  }
+  if (stuck.length) console.log(`📣 Recovered ${stuck.length} waiting campaign(s)`);
+}
+
+async function startCampaignWorkers() {
+  if (started) return;
+  started = true;
+
+  if (mongoose.connection.readyState !== 1) {
+    await mongoose.connect(process.env.MONGO_URI || process.env.MONGODB_URI);
+  }
+
+  const dispatchWorker = new Worker('campaign-dispatch', expand, { connection, concurrency: 2 });
+  const webWorker = new Worker('campaign-web', sendWebBatch, { connection, concurrency: 5 });
   waWorker = new Worker('campaign-wa', sendWhatsApp, {
     connection,
     concurrency: WA_CONCURRENCY,
     limiter: { max: WA_RPS, duration: 1000 },
   });
+  workers = [dispatchWorker, webWorker, waWorker];
+  workers.forEach((w) => w.on('error', (e) => console.error('[campaign worker]', e.message)));
+
+  dispatchQueue = new Queue('campaign-dispatch', { connection });
+
+  await recoverStuckCampaigns();
+  sweepTimer = setInterval(
+    () => recoverStuckCampaigns().catch((e) => console.error('[campaign sweep]', e.message)),
+    60 * 1000
+  );
 
   console.log(`📣 Campaign workers running (WhatsApp ${WA_RPS}/s)`);
-})();
+}
+
+async function stopCampaignWorkers() {
+  clearInterval(sweepTimer);
+  await Promise.all(workers.map((w) => w.close()));
+}
+
+module.exports = { startCampaignWorkers, stopCampaignWorkers };
+
+// Still works standalone: `node workers/campaignWorker.js`
+if (require.main === module) {
+  startCampaignWorkers().catch((e) => {
+    console.error('Campaign worker failed to start', e);
+    process.exit(1);
+  });
+  ['SIGTERM', 'SIGINT'].forEach((s) =>
+    process.on(s, async () => {
+      await stopCampaignWorkers();
+      process.exit(0);
+    })
+  );
+}

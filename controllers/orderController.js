@@ -12,6 +12,7 @@ const axios = require('axios');
 const fs = require('fs').promises;
 const path = require('path');
 const ordersJsonPath = path.join(__dirname, '../data/orders.json');
+const OrderAssignment = require('../models/OrderAssignment');
 
 // Utility function to format scheduled delivery time.
 // Always IST, whatever timezone the server runs in.
@@ -84,6 +85,14 @@ const deleteOrder = async (req, res) => {
       await releaseCitySlot(deletedOrder.address.city, deletedOrder.scheduledDelivery);
     }
 
+    // Remove vendor assignments for this order (also frees the vendor's time window)
+    try {
+      const r = await OrderAssignment.deleteMany({ order: deletedOrder._id });
+      if (r.deletedCount) console.log(`[Order] Removed ${r.deletedCount} assignment(s) for deleted order ${id}`);
+    } catch (assignErr) {
+      console.error('Failed to remove assignments after order delete:', assignErr);
+    }
+
     // Keep orders.json backup in sync
     try {
       const data = await fs.readFile(ordersJsonPath, 'utf8');
@@ -110,7 +119,6 @@ const deleteOrder = async (req, res) => {
     });
   }
 };
-
 // Send Order Confirmation via WhatsApp Cloud API
 const sendOrderConfirmationWhatsApp = async (order) => {
   let payload = null;

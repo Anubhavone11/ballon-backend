@@ -41,15 +41,19 @@ const voiceRoutes = require('./routes/voiceRoutes');
 const chatRoutes = require('./routes/chatRoutes');
 const bannerRoutes = require('./routes/bannerRoutes');
 const addonRoutes = require('./routes/addon');
-// 👇 VENDOR: vendor portal + admin vendor operations
+// VENDOR: vendor portal + admin vendor operations
 const vendorPortalRoutes = require('./routes/vendorPortalRoutes');
 const adminVendorOpsRoutes = require('./routes/adminVendorOpsRoutes');
+// 👇 SALESMAN: salesman portal, admin salesman ops, vendor view of salesman bookings
+const salesmanPortalRoutes = require('./routes/salesmanPortalRoutes');
+const adminSalesmanRoutes = require('./routes/adminSalesmanRoutes');
+const vendorSalesBookingRoutes = require('./routes/vendorSalesBookingRoutes');
 
 // Controllers & Global Services
 const settingsController = require('./controllers/settingsController');
 const { initSocket } = require('./socket/socketSetup');
 const { startMatchmakingSweep } = require('./controllers/Matchmakingsweep');
-const abandonedReminders = require('./workers/abandonedReminders'); // 👈 ADDED
+const abandonedReminders = require('./workers/abandonedReminders');
 
 const app = express();
 app.set('trust proxy', 1);
@@ -60,7 +64,6 @@ const redisClient = createClient({
   RESP: 2,
   socket: {
     connectTimeout: 5000,
-    // Keep retrying in the background, but never faster than once every 5 seconds
     reconnectStrategy: (retries) => Math.min(retries * 500, 5000),
   },
 });
@@ -76,7 +79,6 @@ redisClient.on('connect', () => {
 app.set('redisClient', redisClient);
 
 // ─── Redis Cache Middleware ──────────────────────────────────────────────────
-// Falls straight through to the database if Redis is down.
 const cacheMiddleware = (durationInSeconds = 300) => {
   return async (req, res, next) => {
     if (req.method !== 'GET' || !redisClient.isReady) {
@@ -95,7 +97,6 @@ const cacheMiddleware = (durationInSeconds = 300) => {
 
       console.log(`[REDIS CACHE MISS] Key: "${cacheKey}"`);
 
-      // Intercept res.json to store fresh data into Redis
       const sendJsonResponse = res.json.bind(res);
       res.json = (body) => {
         if (res.statusCode >= 200 && res.statusCode < 300 && redisClient.isReady) {
@@ -120,19 +121,17 @@ const cacheMiddleware = (durationInSeconds = 300) => {
   };
 };
 
-// ─── JWT Secret Check ────────────────────────────────────────────────────────
-if (!process.env.JWT_SECRET_SELLER) {
-  console.error('[FATAL] JWT_SECRET_SELLER is not set in .env');
-  console.error('Generate one with: node -e "console.log(require(\'crypto\').randomBytes(64).toString(\'hex\'))"');
-  process.exit(1);
-}
-
-// 👇 VENDOR: secret used to sign vendor portal tokens (must differ from JWT_SECRET_SELLER)
-if (!process.env.VENDOR_JWT_SECRET) {
-  console.error('[FATAL] VENDOR_JWT_SECRET is not set in .env');
-  console.error('Generate one with: node -e "console.log(require(\'crypto\').randomBytes(64).toString(\'hex\'))"');
-  process.exit(1);
-}
+// ─── Secret Checks ───────────────────────────────────────────────────────────
+const requireSecret = (name) => {
+  if (!process.env[name]) {
+    console.error(`[FATAL] ${name} is not set in .env`);
+    console.error('Generate one with: node -e "console.log(require(\'crypto\').randomBytes(64).toString(\'hex\'))"');
+    process.exit(1);
+  }
+};
+requireSecret('JWT_SECRET_SELLER');
+requireSecret('VENDOR_JWT_SECRET');   // must differ from JWT_SECRET_SELLER
+requireSecret('SALESMAN_JWT_SECRET'); // 👇 SALESMAN: must differ from the other two
 
 // ─── CORS Configuration ──────────────────────────────────────────────────────
 const allowedOrigins = [
@@ -140,7 +139,7 @@ const allowedOrigins = [
   'http://localhost:5174',
   'http://localhost:5175',
   'http://localhost:8081',
-  'https://decoryy.com',            // non-www (was missing: caused "Network Error" for those visitors)
+  'https://decoryy.com',
   'https://www.decoryy.com',
   'https://admin.decoryy.com',
   'https://ballon-frontend.vercel.app',
@@ -148,13 +147,11 @@ const allowedOrigins = [
   'https://ballon-admin-beta.vercel.app',
 ];
 
-// Also allow your own Vercel preview deployments
 const isAllowedOrigin = (origin) =>
   !origin ||
   allowedOrigins.includes(origin) ||
   /^https:\/\/ballon-frontend-[a-z0-9-]+\.vercel\.app$/.test(origin);
 
-// cors() alone handles headers + preflight.
 app.use(cors({
   origin: function (origin, callback) {
     if (isAllowedOrigin(origin)) {
@@ -193,8 +190,9 @@ const dataDir = path.join(__dirname, 'data');
 const userProductDir = path.join(dataDir, 'userproduct');
 const productUploadsDir = path.join(dataDir, 'products');
 const sellerProfilesDir = path.join(dataDir, 'seller-profiles');
+const salesmanBookingsDir = path.join(dataDir, 'salesman-bookings'); // 👇 SALESMAN
 
-[dataDir, userProductDir, productUploadsDir, sellerProfilesDir].forEach(dir => {
+[dataDir, userProductDir, productUploadsDir, sellerProfilesDir, salesmanBookingsDir].forEach(dir => {
   if (!fs.existsSync(dir)) {
     fs.mkdirSync(dir, { recursive: true });
     console.log('Created directory:', dir);
@@ -266,8 +264,7 @@ mongoose.set('autoIndex', true);
 // ─── Mount Routes & Start Server ─────────────────────────────────────────────
 async function startServer() {
   try {
-    // 1. Connect Redis. If it is down, keep going: cache is skipped and
-    //    rate limiting falls back to in-memory, so checkout never goes down with it.
+    // 1. Connect Redis (optional: cache skipped and rate limiting falls back to memory)
     console.log('Connecting to Redis...');
     try {
       await redisClient.connect();
@@ -275,7 +272,6 @@ async function startServer() {
       console.error('Redis unavailable, continuing without cache:', e.message);
     }
 
-    // Redis-backed store when Redis is up, otherwise the default in-memory store
     const makeStore = (prefix) =>
       redisClient.isReady
         ? new RedisStore({
@@ -284,13 +280,13 @@ async function startServer() {
           })
         : undefined;
 
-    // 2. Rate Limiters (lenient)
+    // 2. Rate Limiters
     const globalLimiter = rateLimit({
       windowMs: 15 * 60 * 1000,
       max: 1500,
       standardHeaders: true,
       legacyHeaders: false,
-      passOnStoreError: true, // if the store errors, let the request through
+      passOnStoreError: true,
       skip: (req) => req.method === 'OPTIONS',
       store: makeStore('rl:global:'),
       handler: (req, res) => {
@@ -305,7 +301,7 @@ async function startServer() {
     const authLimiter = rateLimit({
       windowMs: 15 * 60 * 1000,
       max: 50,
-      skipSuccessfulRequests: true, // only failed attempts count
+      skipSuccessfulRequests: true,
       standardHeaders: true,
       legacyHeaders: false,
       passOnStoreError: true,
@@ -328,15 +324,14 @@ async function startServer() {
     app.use('/api/notifications', require('./routes/notifications'));
 
     // High-Read Cached Routes
-    app.use('/api/categories', cacheMiddleware(300), categoryRoutes);       // 5 mins
-    // Original mount: serves /api/categories/:id/subcategories
+    app.use('/api/categories', cacheMiddleware(300), categoryRoutes);
     app.use('/api/categories', subCategoryRoutes);
     app.use('/api/subcategories', cacheMiddleware(300), subCategoryRoutes);
     app.use('/api/banners', cacheMiddleware(300), bannerRoutes);
     app.use('/api/hero-carousel', cacheMiddleware(300), heroCarouselRoutes);
-    app.use('/api/bestseller', cacheMiddleware(180), bestSellerRoutes);      // 3 mins
+    app.use('/api/bestseller', cacheMiddleware(180), bestSellerRoutes);
     app.use('/api/featured-products', cacheMiddleware(180), featuredProductRoutes);
-    app.use('/api/cities', cacheMiddleware(600), require('./routes/city')); // 10 mins
+    app.use('/api/cities', cacheMiddleware(600), require('./routes/city'));
     app.use('/api/blog', cacheMiddleware(300), blogRoutes);
     app.use('/api/personalization', personalizationRoutes);
 
@@ -447,10 +442,17 @@ async function startServer() {
 
     app.use('/api/admin/broadcast', require('./routes/adminCampaignRoutes'));
 
-    // 👇 VENDOR: vendor portal (username/password logins created by admin) + admin vendor tools
+    // VENDOR: vendor portal + admin vendor tools
+    // 👇 SALESMAN bookings for vendors: this MUST be mounted BEFORE '/api/vendor-portal'
+    app.use('/api/vendor-portal/sales-bookings', vendorSalesBookingRoutes);
     app.use('/api/vendor-portal/auth/login', authLimiter);
     app.use('/api/vendor-portal', vendorPortalRoutes);
     app.use('/api/admin/vendor-ops', adminVendorOpsRoutes);
+
+    // 👇 SALESMAN: portal (own login) + admin tools
+    app.use('/api/salesman-portal/auth/login', authLimiter);
+    app.use('/api/salesman-portal', salesmanPortalRoutes);
+    app.use('/api/admin/salesman-ops', adminSalesmanRoutes);
 
     app.patch('/api/admin/cities/:id/slot-settings', async (req, res) => {
       try {
@@ -464,7 +466,6 @@ async function startServer() {
           return res.status(404).json({ success: false, message: 'City not found' });
         }
 
-        // Invalidate cached /api/cities responses if Redis is connected
         if (redisClient.isReady) {
           const keys = await redisClient.keys('cache:/api/cities*').catch(() => []);
           if (keys.length) await redisClient.del(keys).catch(() => {});
@@ -475,13 +476,13 @@ async function startServer() {
         return res.status(500).json({ success: false, message: err.message });
       }
     });
-
+app.use('/api/admin/analytics', require('./routes/analytics'));
     app.use('/api/addon-categories', require('./routes/addonCategoryRoutes'));
 
-    // Original catch-all mount for subCategoryRoutes (must stay LAST among /api routes)
+    // Catch-all mount for subCategoryRoutes (must stay LAST among /api routes)
     app.use('/api', subCategoryRoutes);
 
-    // Global error handler: keeps real status codes instead of turning everything into 500
+    // Global error handler
     app.use((err, req, res, next) => {
       console.error('Error:', err.message);
       const status = err.status || err.statusCode || 500;
@@ -510,12 +511,11 @@ async function startServer() {
     startMatchmakingSweep();
     console.log('Matchmaking sweep job started');
 
-    // 👇 ADDED: abandoned checkout / cart web-push reminders
-    // Set ENABLE_REMINDERS=false in .env to turn it off (e.g. local testing)
-    if (process.env.ENABLE_REMINDERS !== 'false') {
-      abandonedReminders.start();
-      console.log('Abandoned checkout/cart reminder job started');
-    }
+   if (process.env.RUN_CAMPAIGN_WORKER !== 'false') {
+  require('./workers/campaignWorker')
+    .startCampaignWorkers()
+    .catch((e) => console.error('Campaign worker failed to start:', e.message));
+}
 
     // 6. Listen on HTTP Port
     httpServer.listen(PORT, () => {

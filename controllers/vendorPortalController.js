@@ -1,11 +1,25 @@
 const OrderAssignment = require('../models/OrderAssignment');
 const Seller = require('../models/Seller');
 const { ACTIVE_STATUSES, isId, toObjectId, vendorUpdateStatus, AssignmentError } = require('../utils/assignmentService');
+const { enrichAssignmentsWithImages } = require('../utils/enrichOrderImages');
 
-// Only what a vendor needs (no email or transaction id).
-// totalAmount is included so the vendor sees the exact 70% / 30% split.
-const ORDER_FIELDS =
-  'customOrderId customerName phone address items addOns scheduledDelivery paymentMethod paymentStatus totalAmount upfrontAmount remainingAmount orderStatus';
+// Everything a vendor needs to do the job (still no customer email or transaction id).
+// - items / addOns: name, price, quantity and image of every package
+// - address: full address including landmark and map coordinates
+// - pricing fields: so the vendor sees the exact total and the 70% / 30% split
+// Fields that do not exist on your Order schema are simply ignored by Mongoose.
+const ORDER_FIELDS = [
+  'customOrderId', 'customerName', 'phone', 'whatsappPhone', 'address',
+  'occasion', 'timeSlot', 'decorationDetails', 'balloonColours', 'otherChanges', 'referenceImage', 'source',
+  'items', 'addOns',
+  'scheduledDelivery', 'createdAt',
+  'paymentMethod', 'paymentStatus',
+  'totalAmount', 'upfrontAmount', 'remainingAmount',
+  'shippingCost', 'codExtraCharge', 'finalTotal', 'couponCode',
+  'notes', 'specialInstructions', 'instructions', 'deliveryInstructions',
+  'orderStatus',
+].join(' ');
+
 const HISTORY_STATUSES = ['completed', 'declined', 'released', 'cancelled'];
 const IST_MS = 5.5 * 3600000;
 
@@ -21,6 +35,15 @@ const parseDate = (v) => {
   if (!v) return null;
   const d = new Date(v);
   return isNaN(d.getTime()) ? null : d;
+};
+
+// Image enrichment must never break the response
+const withImages = async (list) => {
+  try {
+    await enrichAssignmentsWithImages(list);
+  } catch (err) {
+    console.error('enrich images failed:', err.message);
+  }
 };
 
 exports.dashboard = async (req, res) => {
@@ -71,6 +94,8 @@ exports.dashboard = async (req, res) => {
         },
       ]),
     ]);
+
+    await withImages([current, next, ...today].filter(Boolean));
 
     const counts = {};
     grouped.forEach((g) => (counts[g._id] = g.count));
@@ -126,6 +151,9 @@ exports.listOrders = async (req, res) => {
         .populate({ path: 'order', select: ORDER_FIELDS }).lean(),
       OrderAssignment.countDocuments(q),
     ]);
+
+    await withImages(items);
+
     return res.json({
       success: true,
       assignments: items,
@@ -142,6 +170,7 @@ exports.getOrder = async (req, res) => {
     const a = await OrderAssignment.findOne({ _id: req.params.id, seller: req.vendor.sellerId })
       .populate({ path: 'order', select: ORDER_FIELDS }).lean();
     if (!a) return res.status(404).json({ success: false, message: 'Order not found.' });
+    await withImages([a]);
     return res.json({ success: true, assignment: a });
   } catch (err) {
     return handle(res, err, 'vendor getOrder error');

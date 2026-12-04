@@ -70,7 +70,7 @@ const assertSellerFree = async (sellerId, start, end, excludeId) => {
 function computePaymentSplit(orderDoc, paymentInput = {}) {
   const upfront = Number(orderDoc?.upfrontAmount || 0);
   const remaining = Number(orderDoc?.remainingAmount || 0);
-  const total = Number(orderDoc?.totalAmount || upfront + remaining);
+  const total = Number(orderDoc?.finalTotal || orderDoc?.totalAmount || upfront + remaining);
 
   const platformCommission = Math.round((total * COMMISSION_RATE) / 100);
   const vendorEarning = Math.max(0, total - platformCommission);
@@ -116,13 +116,15 @@ async function assignOrder({ orderId, sellerId, startAt, endAt, durationHours, n
 
   const [order, seller] = await Promise.all([
     Order.findById(orderId)
-      .select('customOrderId orderStatus scheduledDelivery totalAmount upfrontAmount remainingAmount')
+      .select('customOrderId orderStatus scheduledDelivery totalAmount finalTotal upfrontAmount remainingAmount')
       .lean(),
     Seller.findById(sellerId).select('name approved blocked').lean(),
   ]);
   if (!order) throw new AssignmentError(404, 'Order not found.');
   if (!seller) throw new AssignmentError(404, 'Vendor not found.');
-  if (order.orderStatus === 'cancelled') throw new AssignmentError(400, 'A cancelled order cannot be assigned.');
+  if (String(order.orderStatus).toLowerCase() === 'cancelled') {
+    throw new AssignmentError(400, 'A cancelled order cannot be assigned.');
+  }
   if (seller.blocked) throw new AssignmentError(400, 'This vendor is blocked.');
   if (seller.approved === false) throw new AssignmentError(400, 'This vendor is not approved yet.');
 
@@ -160,7 +162,7 @@ async function assignOrder({ orderId, sellerId, startAt, endAt, durationHours, n
     ).catch((e) => console.error('[Assign] restore failed:', e.message));
   };
 
-  // Pre-calculate expected split so vendor sees accurate numbers even before completion
+  // Pre-calculate expected split so vendor sees accurate numbers immediately
   const initialSplit = computePaymentSplit(order, { paymentConfirmed: false, collectedAmount: 0 });
   initialSplit.paymentConfirmed = false;
   initialSplit.confirmedAt = undefined;
@@ -207,6 +209,29 @@ async function assignOrder({ orderId, sellerId, startAt, endAt, durationHours, n
       'VENDOR_BUSY'
     );
   }
+
+  // Sync Order: link assignedVendor, pre-record expected commission, and keep status 'confirmed' (if currently 'processing')
+  const curStatus = String(order.orderStatus || '').toLowerCase();
+  await Order.updateOne(
+    { _id: order._id },
+    {
+      $set: {
+        assignedVendor: seller._id,
+        commission: initialSplit.platformCommission,
+        ...(curStatus === 'processing' ? { orderStatus: 'confirmed' } : {}),
+      },
+      $push: {
+        history: {
+          action: existing ? 'reassigned' : 'assigned',
+          by: 'admin',
+          byName: 'Admin',
+          at: new Date(),
+          note: `Assigned to ${seller.name}`,
+        },
+      },
+    }
+  ).catch((e) => console.error('[Assign] Order sync on assign failed:', e.message));
+
   return doc;
 }
 
@@ -228,7 +253,7 @@ async function vendorUpdateStatus({ assignmentId, sellerId, status, note = '', c
     _id: assignmentId,
     seller: sellerId,
     active: true,
-  }).populate('order', 'customOrderId totalAmount upfrontAmount remainingAmount paymentStatus orderStatus');
+  }).populate('order', 'customOrderId totalAmount finalTotal upfrontAmount remainingAmount paymentStatus orderStatus');
 
   if (!assignment) {
     throw new AssignmentError(404, 'Active order assignment not found.', 'NOT_FOUND');
@@ -244,13 +269,14 @@ async function vendorUpdateStatus({ assignmentId, sellerId, status, note = '', c
     throw new AssignmentError(400, 'Please select or enter a reason to cancel this job.', 'REASON_REQUIRED');
   }
 
+  const now = new Date();
   const set = {
     status,
     active: ACTIVE_STATUSES.includes(status),
   };
 
   if (status === 'declined' || status === 'cancelled') {
-    set.releasedAt = new Date();
+    set.releasedAt = now;
     if (cleanReason) set.cancelReason = cleanReason;
   }
 
@@ -265,18 +291,8 @@ async function vendorUpdateStatus({ assignmentId, sellerId, status, note = '', c
     }
 
     const split = computePaymentSplit(assignment.order, payment);
-    set.completedAt = new Date();
+    set.completedAt = now;
     set.payment = split;
-
-    // Sync main Order status & payment status
-    if (assignment.order?._id) {
-      await Order.findByIdAndUpdate(assignment.order._id, {
-        $set: {
-          orderStatus: 'Delivered',
-          ...(remaining > 0 && split.paymentConfirmed ? { paymentStatus: 'Paid', remainingAmount: 0 } : {}),
-        },
-      }).catch((e) => console.error('[Assign] Order sync failed:', e.message));
-    }
   }
 
   const updated = await OrderAssignment.findOneAndUpdate(
@@ -286,6 +302,7 @@ async function vendorUpdateStatus({ assignmentId, sellerId, status, note = '', c
       $push: {
         history: {
           status,
+          at: now,
           by: 'vendor',
           note: cleanReason,
         },
@@ -297,21 +314,116 @@ async function vendorUpdateStatus({ assignmentId, sellerId, status, note = '', c
   if (!updated) {
     throw new AssignmentError(409, 'This job just changed status. Please refresh and try again.', 'CONFLICT');
   }
+
+  // Sync main Order document 1-to-1 with OrderAssignment:
+  // - accepted / in_progress => keep Order as 'confirmed' (never change to 'in_progress')
+  // - completed => mark Order 'delivered', completedAt, commission, paymentStatus 'completed', upfrontAmount = total, remainingAmount = 0
+  // - declined / cancelled => clear assignedVendor & revert 'confirmed' back to 'processing'
+  if (assignment.order?._id) {
+    if (status === 'accepted' || status === 'in_progress') {
+      const cur = String(assignment.order.orderStatus || '').toLowerCase();
+      await Order.updateOne(
+        { _id: assignment.order._id },
+        {
+          $set: {
+            ...(cur === 'processing' ? { orderStatus: 'confirmed' } : {}),
+          },
+          $push: {
+            history: {
+              action: status === 'accepted' ? 'vendor_accepted' : 'work_started',
+              by: 'vendor',
+              byName: 'Vendor',
+              at: now,
+            },
+          },
+        }
+      ).catch((e) => console.error('[Assign] Order sync on progress failed:', e.message));
+    } else if (status === 'completed') {
+      const remaining = Number(assignment.order.remainingAmount || 0);
+      const total = Number(assignment.order.finalTotal || assignment.order.totalAmount || 0);
+      const platformCommission =
+        updated.payment?.platformCommission ?? Math.round((total * COMMISSION_RATE) / 100);
+
+      await Order.findByIdAndUpdate(assignment.order._id, {
+        $set: {
+          orderStatus: 'delivered',
+          completedAt: now,
+          commission: platformCommission,
+          ...(remaining > 0 && updated.payment?.paymentConfirmed
+            ? {
+                paymentStatus: 'completed',
+                upfrontAmount: total,
+                remainingAmount: 0,
+              }
+            : {}),
+        },
+        $push: {
+          history: {
+            action: 'delivered',
+            by: 'vendor',
+            byName: 'Vendor',
+            at: now,
+            note:
+              updated.payment?.paymentNote ||
+              `Completed & payment confirmed (${updated.payment?.collectionMode || 'paid'})`,
+          },
+        },
+      }).catch((e) => console.error('[Assign] Order sync on completion failed:', e.message));
+    } else if (status === 'declined' || status === 'cancelled') {
+      const cur = String(assignment.order.orderStatus || '').toLowerCase();
+      await Order.updateOne(
+        { _id: assignment.order._id },
+        {
+          $set: {
+            assignedVendor: null,
+            ...(cur === 'confirmed' ? { orderStatus: 'processing' } : {}),
+          },
+          $push: {
+            history: {
+              action: status,
+              by: 'vendor',
+              byName: 'Vendor',
+              at: now,
+              note: cleanReason,
+            },
+          },
+        }
+      ).catch((e) => console.error('[Assign] Order sync on cancel/decline failed:', e.message));
+    }
+  }
+
   return updated;
 }
 
 // ---------- Freeing vendors ----------
 async function releaseAssignment(assignmentId, { by = 'admin', note = '', status = 'released' } = {}) {
   if (!isId(assignmentId)) throw new AssignmentError(400, 'Invalid assignment id.');
+  const now = new Date();
   const updated = await OrderAssignment.findOneAndUpdate(
     { _id: assignmentId, active: true },
     {
-      $set: { active: false, status, releasedAt: new Date() },
-      $push: { history: { status, by, note: String(note).slice(0, 300) } },
+      $set: { active: false, status, releasedAt: now },
+      $push: { history: { status, at: now, by, note: String(note).slice(0, 300) } },
     },
     { new: true }
   );
   if (!updated) throw new AssignmentError(409, 'This assignment is not active anymore.');
+
+  // Sync Order: clear assignedVendor and revert 'confirmed' -> 'processing'
+  if (updated.order) {
+    await Order.updateOne(
+      { _id: updated.order, orderStatus: { $in: ['confirmed', 'Confirmed'] } },
+      {
+        $set: { assignedVendor: null, orderStatus: 'processing' },
+        $push: { history: { action: 'released', by, byName: 'Admin', at: now, note: String(note).slice(0, 300) } },
+      }
+    ).catch(() => {});
+    await Order.updateOne(
+      { _id: updated.order, assignedVendor: updated.seller },
+      { $set: { assignedVendor: null } }
+    ).catch(() => {});
+  }
+
   return updated;
 }
 
@@ -335,13 +447,32 @@ async function releaseByOrder(orderId, note = 'Order cancelled') {
 // Releases ALL active jobs of a vendor
 async function freeSeller(sellerId, { note = 'Freed by admin' } = {}) {
   if (!isId(sellerId)) throw new AssignmentError(400, 'Invalid vendor id.');
+  const now = new Date();
+  const activeJobs = await OrderAssignment.find({ seller: sellerId, active: true }).select('order').lean();
+  const orderIds = activeJobs.map((j) => j.order).filter(Boolean);
+
   const r = await OrderAssignment.updateMany(
     { seller: sellerId, active: true },
     {
-      $set: { active: false, status: 'released', releasedAt: new Date() },
-      $push: { history: { status: 'released', by: 'admin', note: String(note).slice(0, 300) } },
+      $set: { active: false, status: 'released', releasedAt: now },
+      $push: { history: { status: 'released', at: now, by: 'admin', note: String(note).slice(0, 300) } },
     }
   );
+
+  if (orderIds.length) {
+    await Order.updateMany(
+      { _id: { $in: orderIds }, orderStatus: { $in: ['confirmed', 'Confirmed'] } },
+      {
+        $set: { assignedVendor: null, orderStatus: 'processing' },
+        $push: { history: { action: 'released', by: 'admin', byName: 'Admin', at: now, note: String(note).slice(0, 300) } },
+      }
+    ).catch(() => {});
+    await Order.updateMany(
+      { _id: { $in: orderIds }, assignedVendor: sellerId },
+      { $set: { assignedVendor: null } }
+    ).catch(() => {});
+  }
+
   return r.modifiedCount || 0;
 }
 

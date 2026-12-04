@@ -1,6 +1,7 @@
 const bcrypt = require('bcryptjs');
 const VendorAccount = require('../models/VendorAccount');
 const OrderAssignment = require('../models/OrderAssignment');
+const Order = require('../models/Order');
 const Seller = require('../models/Seller');
 const svc = require('../utils/assignmentService');
 
@@ -143,8 +144,14 @@ exports.listAssignments = async (req, res) => {
     if (status === 'active') q.status = { $in: ACTIVE_STATUSES };
     else if (status === 'history') q.status = { $in: HISTORY_STATUSES };
     else if (status !== 'all' && OrderAssignment.ALL_STATUSES.includes(status)) q.status = status;
-    if (sellerId) { if (!isId(sellerId)) return res.status(400).json({ success: false, message: 'Invalid vendor id.' }); q.seller = sellerId; }
-    if (orderId) { if (!isId(orderId)) return res.status(400).json({ success: false, message: 'Invalid order id.' }); q.order = orderId; }
+    if (sellerId) {
+      if (!isId(sellerId)) return res.status(400).json({ success: false, message: 'Invalid vendor id.' });
+      q.seller = sellerId;
+    }
+    if (orderId) {
+      if (!isId(orderId)) return res.status(400).json({ success: false, message: 'Invalid order id.' });
+      q.order = orderId;
+    }
     const f = parseDate(from);
     const t = parseDate(to);
     if (f || t) {
@@ -177,10 +184,21 @@ exports.assign = async (req, res) => {
   try {
     const { orderId, sellerId, startAt, endAt, durationHours, notes, reassign } = req.body || {};
     const doc = await svc.assignOrder({
-      orderId, sellerId, startAt, endAt, durationHours, notes,
+      orderId,
+      sellerId,
+      startAt,
+      endAt,
+      durationHours,
+      notes,
       adminId: req.user?.id,
       reassign: reassign === true || reassign === 'true',
     });
+
+    await Order.findByIdAndUpdate(orderId, {
+      $set: { assignedVendor: sellerId },
+      $push: { history: { action: 'assigned', by: 'admin', byName: 'Admin', note: 'Assigned via Order Assignments' } },
+    }).catch(() => {});
+
     return res.status(201).json({ success: true, message: 'Order assigned.', assignment: doc });
   } catch (err) {
     return handle(res, err, 'assign');
@@ -190,6 +208,14 @@ exports.assign = async (req, res) => {
 exports.release = async (req, res) => {
   try {
     const doc = await svc.releaseAssignment(req.params.id, { by: 'admin', note: req.body?.reason || 'Released by admin' });
+
+    if (doc?.order) {
+      await Order.findByIdAndUpdate(doc.order, {
+        $set: { assignedVendor: null },
+        $push: { history: { action: 'released', by: 'admin', byName: 'Admin', note: req.body?.reason || 'Released by admin' } },
+      }).catch(() => {});
+    }
+
     return res.json({ success: true, message: 'Assignment released. Vendor is free for that time.', assignment: doc });
   } catch (err) {
     return handle(res, err, 'release');
@@ -200,7 +226,8 @@ exports.getOrderAssignment = async (req, res) => {
   try {
     if (!isId(req.params.orderId)) return res.status(400).json({ success: false, message: 'Invalid order id.' });
     const a = await OrderAssignment.findOne({ order: req.params.orderId, active: true })
-      .populate('seller', 'name city businessPhone').lean();
+      .populate('seller', 'name city businessPhone')
+      .lean();
     return res.json({ success: true, assignment: a || null });
   } catch (err) {
     return handle(res, err, 'getOrderAssignment');
@@ -211,7 +238,17 @@ exports.getOrderAssignment = async (req, res) => {
 exports.freeSeller = async (req, res) => {
   try {
     const n = await svc.freeSeller(req.params.sellerId, { note: req.body?.reason || 'Freed by admin' });
-    return res.json({ success: true, message: n ? `Vendor freed (${n} job${n > 1 ? 's' : ''} released).` : 'Vendor had no active jobs.', released: n });
+
+    await Order.updateMany(
+      { assignedVendor: req.params.sellerId, orderStatus: { $nin: ['delivered', 'cancelled'] } },
+      { $set: { assignedVendor: null } }
+    ).catch(() => {});
+
+    return res.json({
+      success: true,
+      message: n ? `Vendor freed (${n} job${n > 1 ? 's' : ''} released).` : 'Vendor had no active jobs.',
+      released: n,
+    });
   } catch (err) {
     return handle(res, err, 'freeSeller');
   }
@@ -238,7 +275,11 @@ exports.availableSellers = async (req, res) => {
       return res.status(400).json({ success: false, message: 'Valid from and to times are required.' });
     }
     const sellers = await svc.availableSellers({
-      start, end, city: req.query.city, pincode: req.query.pincode, limit: req.query.limit,
+      start,
+      end,
+      city: req.query.city,
+      pincode: req.query.pincode,
+      limit: req.query.limit,
     });
     return res.json({ success: true, sellers });
   } catch (err) {
