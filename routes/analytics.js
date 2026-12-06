@@ -28,9 +28,9 @@ router.get('/overview', authenticateToken, isAdmin, async (req, res) => {
     return res.status(503).json({ success: false, message: 'Analytics is not configured on the server' });
   }
 
-  const days = [7, 28, 90].includes(Number(req.query.days)) ? Number(req.query.days) : 7;
+  const days = [7, 14, 28, 90].includes(Number(req.query.days)) ? Number(req.query.days) : 7;
   const redis = req.app.get('redisClient');
-  const cacheKey = `ga:overview:${days}`;
+  const cacheKey = `ga:overview:v2:${days}`;
 
   try {
     if (redis?.isReady) {
@@ -64,7 +64,12 @@ router.get('/overview', authenticateToken, isAdmin, async (req, res) => {
         property,
         dateRanges: [current],
         dimensions: [{ name: 'date' }],
-        metrics: [{ name: 'activeUsers' }],
+        metrics: [
+          { name: 'activeUsers' },
+          { name: 'newUsers' },
+          { name: 'sessions' },
+          { name: 'screenPageViews' },
+        ],
         orderBys: [{ dimension: { dimensionName: 'date' } }],
       }),
       client.runReport({
@@ -89,7 +94,7 @@ router.get('/overview', authenticateToken, isAdmin, async (req, res) => {
         dimensions: [{ name: 'unifiedScreenName' }],
         metrics: [{ name: 'screenPageViews' }],
         orderBys: [{ metric: { metricName: 'screenPageViews' }, desc: true }],
-        limit: 8,
+        limit: 10,
       }),
       client.runRealtimeReport({ property, metrics: [{ name: 'activeUsers' }] }),
       client.runRealtimeReport({
@@ -133,7 +138,10 @@ router.get('/overview', authenticateToken, isAdmin, async (req, res) => {
       },
       daily: (dailyRes.rows || []).map((r) => ({
         date: r.dimensionValues[0].value, // YYYYMMDD
-        users: num(r.metricValues[0].value),
+        users: num(r.metricValues?.[0]?.value),
+        newUsers: num(r.metricValues?.[1]?.value),
+        sessions: num(r.metricValues?.[2]?.value),
+        views: num(r.metricValues?.[3]?.value),
       })),
       countries: list(countryRes, 'users'),
       platforms: list(platformRes, 'users'),
