@@ -119,6 +119,103 @@ const deleteOrder = async (req, res) => {
     });
   }
 };
+// Add right after deleteOrder in controllers/orderController.js:
+
+// Clean up an unpaid online order when PhonePe payment fails or user cancels popup.
+// Safe: refuses to touch any order whose paymentStatus is 'completed' or 'pending_upfront'.
+const cleanupFailedOnlineOrder = async (req, res) => {
+  try {
+    const { id } = req.params;
+    if (!OBJECT_ID_RE.test(id)) {
+      return res.status(400).json({ success: false, message: 'Invalid order id.' });
+    }
+
+    const order = await Order.findById(id);
+    if (!order) {
+      return res.status(200).json({ success: true, message: 'Order already removed.' });
+    }
+
+    const isOnline = ['phonepe', 'online'].includes(String(order.paymentMethod || '').toLowerCase());
+    if (!isOnline) {
+      return res.status(400).json({ success: false, message: 'Not an online payment order.' });
+    }
+
+    // Never delete or modify an order that has already been paid
+    if (['completed', 'pending_upfront'].includes(order.paymentStatus)) {
+      return res.status(200).json({ success: true, paid: true, message: 'Order is already paid.' });
+    }
+
+    // Release reserved city slot if held
+    if (order.slotReserved && order.address?.city && order.scheduledDelivery) {
+      await releaseCitySlot(order.address.city, order.scheduledDelivery).catch((err) =>
+        console.error('[OnlineFail] Failed to release city slot:', err.message)
+      );
+    }
+
+    // Remove the unconfirmed draft order so failed payments don't create ghost orders
+    await Order.findByIdAndDelete(id);
+
+    // Keep orders.json backup in sync if present
+    try {
+      const data = await fs.readFile(ordersJsonPath, 'utf8');
+      let orders = JSON.parse(data);
+      if (Array.isArray(orders)) {
+        orders = orders.filter((o) => o._id?.toString() !== id);
+        await fs.writeFile(ordersJsonPath, JSON.stringify(orders, null, 2));
+      }
+    } catch (_) {
+      // Ignore if orders.json doesn't exist or doesn't contain draft
+    }
+
+    console.log(`[OnlineFail] Cleaned up unpaid online draft order #${order.customOrderId || id}`);
+    return res.status(200).json({
+      success: true,
+      cleaned: true,
+      message: 'Unpaid online order removed.',
+    });
+  } catch (error) {
+    console.error('Error cleaning up failed online order:', error);
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to clean up unpaid order.',
+      error: error.message,
+    });
+  }
+};
+
+// Optional: Run on a timer (e.g., every 10 mins) to free slots from users who closed browser mid-payment
+const expireAbandonedOnlineOrders = async (maxAgeMinutes = 20) => {
+  try {
+    const cutoff = new Date(Date.now() - maxAgeMinutes * 60 * 1000);
+    const abandoned = await Order.find({
+      paymentMethod: { $in: ['phonepe', 'online'] },
+      paymentStatus: { $in: ['pending', 'processing', 'failed'] },
+      createdAt: { $lt: cutoff },
+    });
+
+    for (const order of abandoned) {
+      if (order.slotReserved && order.address?.city && order.scheduledDelivery) {
+        await releaseCitySlot(order.address.city, order.scheduledDelivery).catch(() => {});
+      }
+      await Order.findByIdAndDelete(order._id);
+      console.log(`[Cleanup] Expired abandoned online order #${order.customOrderId || order._id}`);
+    }
+  } catch (err) {
+    console.error('[Cleanup] Error expiring abandoned online orders:', err.message);
+  }
+};
+
+// Payment status labels shared by WhatsApp (and mirrored in the email)
+// NOTE: "pending_upfront" means the upfront part HAS been paid.
+const WHATSAPP_PAYMENT_LABELS = {
+  completed: 'Paid',
+  pending_upfront: 'Upfront Paid',
+  pending: 'Pending',
+  failed: 'Failed',
+  refund_pending: 'Refund Due',
+  refunded: 'Refunded',
+};
+
 // Send Order Confirmation via WhatsApp Cloud API
 const sendOrderConfirmationWhatsApp = async (order) => {
   let payload = null;
@@ -173,12 +270,7 @@ const sendOrderConfirmationWhatsApp = async (order) => {
     const fullAddress = `${street}${city}${pincode}`.trim() || 'Address on file';
 
     // Payment label mapping
-    const paymentStatusMap = {
-      completed: 'Paid',
-      pending_upfront: 'Upfront Pending',
-      pending: 'Pending',
-    };
-    const paymentLabel = paymentStatusMap[order.paymentStatus] || order.paymentStatus || 'Pending';
+    const paymentLabel = WHATSAPP_PAYMENT_LABELS[order.paymentStatus] || order.paymentStatus || 'Pending';
 
     payload = {
       messaging_product: 'whatsapp',
@@ -729,21 +821,37 @@ const createOrder = async (req, res) => {
   }
 };
 
-// ---------- Update Order Status (Admin / System) ----------
+// ---------- Update Order Status / Payment Status / Payment Method (Admin / System) ----------
+const ORDER_STATUS_VALUES = ['processing', 'confirmed', 'manufacturing', 'shipped', 'delivered', 'cancelled'];
+const PAYMENT_STATUS_VALUES = ['pending', 'pending_upfront', 'completed', 'failed', 'refund_pending', 'refunded'];
+const PAYMENT_METHOD_VALUES = ['cod', 'online', 'phonepe', 'UPI', 'Cash', 'Other'];
+
 const updateOrderStatus = async (req, res) => {
   try {
     const { id } = req.params;
-    const { orderStatus, paymentStatus } = req.body;
+    const { orderStatus, paymentStatus, paymentMethod } = req.body;
 
     if (!OBJECT_ID_RE.test(id)) {
       return res.status(400).json({ success: false, message: 'Invalid order id.' });
     }
-
-    if (!orderStatus && !paymentStatus) {
+    if (!orderStatus && !paymentStatus && !paymentMethod) {
       return res.status(400).json({
         success: false,
-        message: 'Provide orderStatus or paymentStatus to update.',
+        message: 'Provide orderStatus, paymentStatus or paymentMethod to update.',
       });
+    }
+    if (orderStatus && !ORDER_STATUS_VALUES.includes(orderStatus)) {
+      return res.status(400).json({ success: false, message: `Invalid order status: ${JSON.stringify(orderStatus)}.` });
+    }
+    // "cancelled" only goes through the cancel endpoint (stock, slots, refunds, notifications)
+    if (orderStatus === 'cancelled') {
+      return res.status(400).json({ success: false, message: 'Use the cancel action to cancel an order.' });
+    }
+    if (paymentStatus && !PAYMENT_STATUS_VALUES.includes(paymentStatus)) {
+      return res.status(400).json({ success: false, message: `Invalid payment status: ${JSON.stringify(paymentStatus)}.` });
+    }
+    if (paymentMethod && !PAYMENT_METHOD_VALUES.includes(paymentMethod)) {
+      return res.status(400).json({ success: false, message: 'Invalid payment method.' });
     }
 
     const existingOrder = await Order.findById(id);
@@ -751,25 +859,75 @@ const updateOrderStatus = async (req, res) => {
       return res.status(404).json({ success: false, message: 'Order not found.' });
     }
 
+    // A cancelled order's status can never be moved back (payment fields, e.g. "refunded", can still change)
+    if (orderStatus && existingOrder.orderStatus === 'cancelled') {
+      return res.status(400).json({ success: false, message: 'A cancelled order cannot be changed.' });
+    }
+
     const updates = {};
     if (orderStatus) updates.orderStatus = orderStatus;
     if (paymentStatus) updates.paymentStatus = paymentStatus;
+    if (paymentMethod) updates.paymentMethod = paymentMethod;
 
-    // Release slot if admin changes status directly to cancelled via this endpoint
-    if (
-      orderStatus === 'cancelled' &&
-      existingOrder.orderStatus !== 'cancelled' &&
-      existingOrder.slotReserved &&
-      existingOrder.address?.city &&
-      existingOrder.scheduledDelivery
-    ) {
+    // Marked fully paid: nothing is left to collect on delivery
+    if (paymentStatus === 'completed') {
+      updates.remainingAmount = 0;
+    }
+
+    const hasSlotInfo = existingOrder.address?.city && existingOrder.scheduledDelivery;
+    let slotHeld = Boolean(existingOrder.slotReserved);
+
+    // Release the slot on cancel, or when payment is marked failed
+    const goingCancelled = orderStatus === 'cancelled' && existingOrder.orderStatus !== 'cancelled';
+    const goingFailed = paymentStatus === 'failed' && existingOrder.paymentStatus !== 'failed';
+    if ((goingCancelled || goingFailed) && slotHeld && hasSlotInfo) {
       await releaseCitySlot(existingOrder.address.city, existingOrder.scheduledDelivery);
       updates.slotReserved = false;
+      slotHeld = false;
+    }
+
+    // Failed -> paid again: take the slot back
+    if (
+      existingOrder.paymentStatus === 'failed' &&
+      ['pending', 'pending_upfront', 'completed'].includes(paymentStatus) &&
+      !slotHeld &&
+      hasSlotInfo &&
+      existingOrder.orderStatus !== 'cancelled'
+    ) {
+      try {
+        await reserveCitySlot(existingOrder.address.city, existingOrder.scheduledDelivery);
+        updates.slotReserved = true;
+      } catch (slotErr) {
+        return res.status(slotErr.status || 409).json({ success: false, message: slotErr.message });
+      }
+    }
+
+    const paymentChanged = paymentStatus && paymentStatus !== existingOrder.paymentStatus;
+    const methodChanged = paymentMethod && paymentMethod !== existingOrder.paymentMethod;
+
+    // Audit trail for payment changes
+    const historyEntries = [];
+    if (paymentChanged) {
+      historyEntries.push({
+        action: 'payment_status_changed',
+        by: 'admin',
+        note: `${existingOrder.paymentStatus} -> ${paymentStatus}`,
+      });
+    }
+    if (methodChanged) {
+      historyEntries.push({
+        action: 'payment_method_changed',
+        by: 'admin',
+        note: `${existingOrder.paymentMethod} -> ${paymentMethod}`,
+      });
     }
 
     const updatedOrder = await Order.findByIdAndUpdate(
       id,
-      { $set: updates },
+      {
+        $set: updates,
+        ...(historyEntries.length && { $push: { history: { $each: historyEntries } } }),
+      },
       { new: true, runValidators: true }
     );
 
@@ -784,7 +942,7 @@ const updateOrderStatus = async (req, res) => {
 
     return res.status(200).json({
       success: true,
-      message: 'Order status updated successfully.',
+      message: 'Order updated successfully.',
       order: {
         ...updatedOrder.toObject(),
         scheduledDeliveryFormatted: formatScheduledDelivery(updatedOrder.scheduledDelivery),
@@ -794,7 +952,7 @@ const updateOrderStatus = async (req, res) => {
     console.error('Error updating order status:', error);
     return res.status(500).json({
       success: false,
-      message: 'Failed to update order status.',
+      message: 'Failed to update order.',
       error: error.message,
     });
   }
@@ -857,7 +1015,10 @@ const cancelOrderCore = async (order, { reason, by, allowed }) => {
   );
   if (!cancelled) return null;
 
-  await restoreStock(cancelled.items);
+  // Unpaid online (PhonePe) orders never took stock, so there is nothing to give back
+  const isOnline = ['phonepe', 'online'].includes(String(cancelled.paymentMethod || '').toLowerCase());
+  const stockWasTaken = !isOnline || ['completed', 'pending_upfront'].includes(order.paymentStatus);
+  if (stockWasTaken) await restoreStock(cancelled.items);
 
   if (cancelled.slotReserved && cancelled.address?.city && cancelled.scheduledDelivery) {
     await releaseCitySlot(cancelled.address.city, cancelled.scheduledDelivery);
@@ -1114,13 +1275,16 @@ async function sendOrderConfirmationEmail(order) {
       : paymentMethod === 'phonepe' || paymentMethod === 'online'
       ? 'Online Payment (PhonePe)'
       : paymentMethod || 'N/A';
+  // NOTE: "pending_upfront" means the upfront part HAS been paid.
   const paymentStatusText =
     paymentStatus === 'completed'
       ? 'Paid'
       : paymentStatus === 'pending_upfront'
-      ? 'Upfront Pending'
+      ? 'Upfront Paid'
+      : paymentStatus === 'failed'
+      ? 'Failed'
       : 'Pending';
-  const paymentStatusColor = paymentStatus === 'completed' ? '#4CAF50' : '#FF9800';
+  const paymentStatusColor = ['completed', 'pending_upfront'].includes(paymentStatus) ? '#4CAF50' : '#FF9800';
 
   let paymentDetailsHtml = `
     <div style="margin-bottom: 20px; padding: 12px; background-color: #F0F4F8; border-left: 4px solid #2196F3; border-radius: 5px;">
@@ -1309,19 +1473,19 @@ async function sendOrderStatusUpdateEmail(order) {
     });
   }
 }
-
 module.exports = {
   createOrder,
   updateOrderStatus,
   getOrdersByEmail,
   getOrderById,
   deleteOrder,
+  cleanupFailedOnlineOrder,
+  expireAbandonedOnlineOrders,
   sendOrderStatusUpdateEmail,
   sendOrderStatusWhatsApp,
   formatScheduledDelivery,
   adminCancelOrder,
   customerCancelOrder,
-  // used by paymentController (online payments)
   sendOrderConfirmationEmail,
   sendOrderConfirmationWhatsApp,
   sanitizeItems,

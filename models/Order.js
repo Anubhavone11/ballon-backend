@@ -97,7 +97,8 @@ const orderSchema = new mongoose.Schema({
 
   cancelledAt: { type: Date },
   cancelReason: { type: String, default: '', set: cleanText },
-  cancelledBy: { type: String, enum: ['admin', 'customer', 'salesman'] },
+  // 'system' = auto-cancelled because an online payment failed
+  cancelledBy: { type: String, enum: ['admin', 'customer', 'salesman', 'system'] },
 
   upfrontAmount: { type: Number, default: 0, min: 0 },
   remainingAmount: { type: Number, default: 0, min: 0 },
@@ -105,6 +106,8 @@ const orderSchema = new mongoose.Schema({
   commission: { type: Number, default: 0 },
   transactionId: { type: String, required: false },
   phonepeMerchantOrderId: { type: String, required: false, index: true },
+  // Every PhonePe attempt id, so a payment made on ANY attempt finds this order
+  phonepeMerchantOrderIds: { type: [String], default: [], index: true },
   couponCode: { type: String, required: false },
   idempotencyKey: { type: String, required: false, sparse: true, unique: true },
 

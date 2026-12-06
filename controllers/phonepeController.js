@@ -1,5 +1,6 @@
 const axios = require('axios');
 const crypto = require('crypto');
+const mongoose = require('mongoose');
 require('dotenv').config();
 const Order = require('../models/Order');
 const Counter = require('../models/Counter');
@@ -25,7 +26,6 @@ const pgBase = () =>
     ? 'https://api.phonepe.com/apis/pg'
     : 'https://api-preprod.phonepe.com/apis/pg-sandbox';
 
-// Cache for the OAuth token (one fetch shared by concurrent requests)
 let oauthToken = null;
 let tokenExpiry = null;
 let tokenPromise = null;
@@ -65,7 +65,6 @@ async function fetchPhonePeToken() {
     }
 
     oauthToken = response.data.access_token;
-    // expires_at is in seconds; keep a 60 second safety margin
     tokenExpiry = response.data.expires_at
       ? new Date(response.data.expires_at * 1000 - 60 * 1000)
       : new Date(Date.now() + 55 * 60 * 1000);
@@ -93,7 +92,6 @@ async function getPhonePeToken() {
   return tokenPromise;
 }
 
-// Calls a PhonePe API. If the token was revoked (401), fetches a new one and retries once.
 async function callPhonePe({ method, url, data, timeout = 15000 }) {
   for (let attempt = 0; attempt < 2; attempt += 1) {
     const token = await getPhonePeToken();
@@ -114,7 +112,7 @@ async function callPhonePe({ method, url, data, timeout = 15000 }) {
       throw err;
     }
   }
-  return null; // unreachable
+  return null;
 }
 
 // ---------------------------------------------------------------------------
@@ -125,43 +123,56 @@ const newMerchantOrderId = () => `MT${Date.now()}${Math.random().toString(36).sl
 const cleanKey = (k) =>
   typeof k === 'string' && k.length >= 8 && k.length <= 100 ? k : null;
 
-// Finds an order from any PhonePe id. Only DEFINED ids are used: a query like
-// { transactionId: undefined } would match every order that has no transactionId.
 const findOrderByPhonePeIds = (...ids) => {
   const list = ids.filter(Boolean).map(String);
   if (!list.length) return Promise.resolve(null);
-  return Order.findOne({
-    $or: [
-      { phonepeMerchantOrderId: { $in: list } },
-      { phonepeMerchantOrderIds: { $in: list } },
-      { transactionId: { $in: list } },
-    ],
-  });
-};
 
-// Marks an unpaid order as failed and releases its reserved city/day slot
-const markOrderFailedAndReleaseSlot = async (orderId) => {
-  const failedOrder = await Order.findOneAndUpdate(
-    { _id: orderId, paymentStatus: 'pending' },
-    { $set: { paymentStatus: 'failed', slotReserved: false } },
-    { new: false }
-  );
-  if (failedOrder?.slotReserved && failedOrder.address?.city && failedOrder.scheduledDelivery) {
-    await releaseCitySlot(failedOrder.address.city, failedOrder.scheduledDelivery);
+  const objectIds = list.filter((id) => mongoose.Types.ObjectId.isValid(id));
+  const orConditions = [
+    { phonepeMerchantOrderId: { $in: list } },
+    { phonepeMerchantOrderIds: { $in: list } },
+    { transactionId: { $in: list } },
+  ];
+  if (objectIds.length) {
+    orConditions.push({ _id: { $in: objectIds } });
   }
+
+  return Order.findOne({ $or: orConditions });
 };
 
-// Amount PhonePe says was paid (in paise) vs what this order expects
+const deleteUnpaidOrderAndReleaseSlot = async (orderId, reason = 'Payment failed or cancelled') => {
+  const order = await Order.findOne({
+    _id: orderId,
+    paymentMethod: { $in: ['phonepe', 'online'] },
+    paymentStatus: { $in: ['pending', 'processing', 'failed'] },
+  });
+
+  if (!order) return false;
+
+  if (order.slotReserved && order.address?.city && order.scheduledDelivery) {
+    await releaseCitySlot(order.address.city, order.scheduledDelivery).catch((err) =>
+      console.error('[PhonePe] Failed to release city slot:', err.message)
+    );
+  }
+
+  await Order.deleteOne({
+    _id: order._id,
+    paymentStatus: { $in: ['pending', 'processing', 'failed'] },
+  });
+
+  console.log(`[PhonePe] Removed unpaid online order #${order.customOrderId || order._id} (${reason})`);
+  return true;
+};
+
 const amountMatches = (order, paidPaise) => {
   const paid = Number(paidPaise);
-  if (!Number.isFinite(paid) || paid <= 0) return true; // PhonePe did not send an amount
+  if (!Number.isFinite(paid) || paid <= 0) return true;
   const expectedRupees = order.paymentMethod === 'cod' ? Number(order.upfrontAmount) : Number(order.totalAmount);
   const expected = Math.round(expectedRupees * 100);
   if (!Number.isFinite(expected) || expected <= 0) return true;
-  return Math.abs(paid - expected) <= 100; // 1 rupee tolerance
+  return Math.abs(paid - expected) <= 100;
 };
 
-// Failure from PhonePe while starting a payment. 503 tells the frontend it is safe to retry.
 const upstreamFailure = (error) => {
   const status = error.response?.status;
   console.error('PhonePe API error:', status, error.response?.data || error.message);
@@ -180,7 +191,6 @@ const upstreamFailure = (error) => {
 // ---------------------------------------------------------------------------
 // Start a payment
 // ---------------------------------------------------------------------------
-// Never throws: always returns { status, body }
 async function initiatePayment(body) {
   try {
     const {
@@ -188,7 +198,7 @@ async function initiatePayment(body) {
       customerName,
       email,
       phone,
-      address, // object, or a street string
+      address,
       city,
       pincode,
       country,
@@ -218,19 +228,16 @@ async function initiatePayment(body) {
       return { status: 500, body: { success: false, message: 'Application configuration missing. Please contact support.' } };
     }
 
-    // ---- Validate input ----
     const payAmount = Number(amount);
     if (!Number.isFinite(payAmount) || payAmount <= 0) {
       return { status: 400, body: { success: false, message: 'Invalid amount provided' } };
     }
 
-    // Email is optional (the checkout form marks it optional)
     if (!customerName || !phone) {
       return { status: 400, body: { success: false, message: 'Customer details are required' } };
     }
     const cleanEmail = email ? String(email).trim() : '';
 
-    // The amount charged must match what the order says
     const isCod = paymentMethod === 'cod';
     const expected = isCod ? Number(upfrontAmount) : Number(finalTotal);
     if (Number.isFinite(expected) && Math.abs(expected - payAmount) > 0.5) {
@@ -257,19 +264,17 @@ async function initiatePayment(body) {
           }))
       : [];
 
-    // ---- Find or create the order (same idempotency key = same order) ----
     const key = cleanKey(idempotencyKey);
     let order = key ? await Order.findOne({ idempotencyKey: key }) : null;
 
     if (order) {
       if (order.paymentStatus === 'completed' || order.paymentStatus === 'pending_upfront') {
-        // Already paid (the customer retried after paying): send them to the status page
         return {
           status: 200,
           body: {
             success: true,
             alreadyPaid: true,
-            orderId: order.transactionId || order.phonepeMerchantOrderId,
+            orderId: order.phonepeMerchantOrderId || order.transactionId,
             merchantOrderId: order.phonepeMerchantOrderId,
             order,
           },
@@ -279,7 +284,17 @@ async function initiatePayment(body) {
         return { status: 409, body: { success: false, message: 'This order can no longer be paid. Please place a new order.' } };
       }
 
-      // If previous attempt failed and released its slot, re-claim a slot before retrying
+      if (order.orderStatus === 'cancelled') {
+        if (order.cancelledBy !== 'system') {
+          return { status: 409, body: { success: false, message: 'This order was cancelled. Please place a new order.' } };
+        }
+        await Order.updateOne(
+          { _id: order._id },
+          { $set: { orderStatus: 'processing', cancelReason: '' }, $unset: { cancelledAt: 1, cancelledBy: 1 } }
+        );
+        order.orderStatus = 'processing';
+      }
+
       if (!order.slotReserved && order.scheduledDelivery && order.address?.city) {
         try {
           await reserveCitySlot(order.address.city, order.scheduledDelivery);
@@ -303,7 +318,6 @@ async function initiatePayment(body) {
         return { status: availability.status || 409, body: { success: false, message: availability.message } };
       }
 
-      // Reserve per-city per-day order slot atomically
       let reservedSlot = null;
       if (scheduledDelivery && resolvedAddress?.city) {
         try {
@@ -325,7 +339,6 @@ async function initiatePayment(body) {
         customOrderId = `decorationcelebration${Date.now()}`;
       }
 
-      // Saved as "pending" BEFORE paying, so the order exists even if the browser is closed
       const doc = new Order({
         customOrderId,
         customerName,
@@ -354,7 +367,6 @@ async function initiatePayment(body) {
         console.log(`[createPhonePeOrder] Pending order created: ${customOrderId}`);
       } catch (saveErr) {
         if (reservedSlot) await releaseCitySlot(reservedSlot.city, scheduledDelivery);
-        // Two identical requests raced: the unique index stopped the second one
         if (key && saveErr && saveErr.code === 11000) {
           order = await Order.findOne({ idempotencyKey: key });
         }
@@ -362,8 +374,6 @@ async function initiatePayment(body) {
       }
     }
 
-    // ---- New payment attempt for this order ----
-    // Every attempt id is remembered, so a payment made on ANY attempt finds the order.
     const merchantOrderId = newMerchantOrderId();
     await Order.updateOne(
       { _id: order._id },
@@ -375,8 +385,8 @@ async function initiatePayment(body) {
 
     const payload = {
       merchantOrderId,
-      amount: Math.round(payAmount * 100), // paise
-      expireAfter: 1200, // 20 minutes
+      amount: Math.round(payAmount * 100),
+      expireAfter: 1200,
       metaInfo: {
         udf1: customerName,
         udf2: cleanEmail,
@@ -405,10 +415,10 @@ async function initiatePayment(body) {
         method: 'post',
         url: `${pgBase()}/checkout/v2/pay`,
         data: payload,
-        timeout: 15000, // shorter than the checkout's 25 second wait, so we answer first
+        timeout: 15000,
       });
     } catch (apiErr) {
-      // The order stays "pending", so the customer's retry reuses it
+      await deleteUnpaidOrderAndReleaseSlot(order._id, 'PhonePe gateway init error');
       return upstreamFailure(apiErr);
     }
 
@@ -422,8 +432,10 @@ async function initiatePayment(body) {
         body: {
           success: true,
           redirectUrl: result.redirectUrl,
-          orderId: result.orderId,
+          orderId: merchantOrderId,
+          phonepeOrderId: result.orderId,
           merchantOrderId,
+          dbOrderId: order._id,
           state: result.state,
           order,
         },
@@ -431,7 +443,7 @@ async function initiatePayment(body) {
     }
 
     console.error('PhonePe payment initiation failed:', result);
-    await markOrderFailedAndReleaseSlot(order._id);
+    await deleteUnpaidOrderAndReleaseSlot(order._id, 'PhonePe returned no redirectUrl');
     return {
       status: 502,
       body: {
@@ -445,8 +457,6 @@ async function initiatePayment(body) {
   }
 }
 
-// Requests with the same idempotency key that arrive while one is still running
-// wait for that one and share its answer, so a double tap can never open two payments.
 const inflightPayments = new Map();
 
 exports.createPhonePeOrder = async (req, res) => {
@@ -476,11 +486,8 @@ exports.createPhonePeOrder = async (req, res) => {
 // ---------------------------------------------------------------------------
 // Post-payment processing
 // ---------------------------------------------------------------------------
-// Safe to call many times (webhook, callback and status polling can all arrive together):
-// the status change is one atomic step, and only the caller that wins it does the work.
 const processOrderPayment = async (order, phonepeOrderId, req) => {
   try {
-    // COD: the upfront payment means they now only owe the remaining amount ("pending_upfront")
     const targetStatus = order.paymentMethod === 'cod' ? 'pending_upfront' : 'completed';
 
     const claimed = await Order.findOneAndUpdate(
@@ -499,7 +506,6 @@ const processOrderPayment = async (order, phonepeOrderId, req) => {
       console.log(
         `[processOrderPayment] Order ${order.customOrderId} already processed (status: ${current?.paymentStatus})`
       );
-      // A second, different payment for an order that is already paid: needs a manual refund
       if (current && phonepeOrderId && current.transactionId && String(current.transactionId) !== String(phonepeOrderId)) {
         console.error(
           `[DUPLICATE PAYMENT] Order ${order.customOrderId} was already paid (${current.transactionId}) ` +
@@ -509,7 +515,17 @@ const processOrderPayment = async (order, phonepeOrderId, req) => {
       return current || order;
     }
 
-    // Edge case: if webhook arrived after order had previously been marked 'failed' (and slot was released), re-claim the slot
+    if (claimed.orderStatus === 'cancelled' && claimed.cancelledBy === 'system') {
+      await Order.updateOne(
+        { _id: claimed._id },
+        { $set: { orderStatus: 'processing', cancelReason: '' }, $unset: { cancelledAt: 1, cancelledBy: 1 } }
+      );
+      claimed.orderStatus = 'processing';
+      claimed.cancelReason = '';
+      claimed.cancelledAt = undefined;
+      claimed.cancelledBy = undefined;
+    }
+
     if (!claimed.slotReserved && claimed.address?.city && claimed.scheduledDelivery) {
       try {
         await reserveCitySlot(claimed.address.city, claimed.scheduledDelivery);
@@ -521,7 +537,6 @@ const processOrderPayment = async (order, phonepeOrderId, req) => {
 
     console.log(`[processOrderPayment] Order ${claimed.customOrderId} marked ${targetStatus}`);
 
-    // -- Commission --
     let seller = null;
     let commission = 0;
     if (claimed.sellerToken) {
@@ -538,7 +553,6 @@ const processOrderPayment = async (order, phonepeOrderId, req) => {
       }
     }
 
-    // -- Stock (atomic) --
     const stockedIds = [];
     for (const item of claimed.items) {
       if (!item.productId) continue;
@@ -561,7 +575,6 @@ const processOrderPayment = async (order, phonepeOrderId, req) => {
       }
     }
 
-    // -- Notifications (never block or fail the payment) --
     sendOrderConfirmationEmail(claimed).catch((err) =>
       console.error('[processOrderPayment] Email notification failed:', err.message)
     );
@@ -569,7 +582,6 @@ const processOrderPayment = async (order, phonepeOrderId, req) => {
       console.error('[processOrderPayment] WhatsApp notification failed:', err.message)
     );
     try {
-      // Same event createOrder emits, so paid online bookings reach admin/seller notifications too
       emit('order.created', { order: claimed, req, seller, commission });
     } catch (err) {
       console.error('[processOrderPayment] order.created notification failed:', err.message);
@@ -589,7 +601,6 @@ exports.phonePeWebhook = async (req, res) => {
   console.log('[phonePeWebhook] Received webhook callback');
 
   try {
-    // 1. Verify Authorization header
     const authHeader = req.headers['authorization'];
     if (!authHeader) {
       console.warn('[phonePeWebhook] Missing Authorization header');
@@ -616,7 +627,6 @@ exports.phonePeWebhook = async (req, res) => {
       return res.status(401).json({ success: false, message: 'Unauthorized' });
     }
 
-    // 2. Parse payload
     const { event, payload } = req.body || {};
     console.log('[phonePeWebhook] Event:', event);
 
@@ -627,7 +637,6 @@ exports.phonePeWebhook = async (req, res) => {
     const merchantOrderId = payload.merchantOrderId;
     const phonepeOrderId = payload.orderId || payload.transactionId;
 
-    // 3. Handle events
     if (event === 'checkout.order.completed') {
       console.log(`[phonePeWebhook] Processing completed event for order: ${merchantOrderId}`);
 
@@ -659,8 +668,7 @@ exports.phonePeWebhook = async (req, res) => {
       console.log(`[phonePeWebhook] Payment failed for order: ${merchantOrderId}`);
       const order = await findOrderByPhonePeIds(merchantOrderId, phonepeOrderId);
       if (order) {
-        // Only an unpaid order can become "failed": a failed attempt must never undo a paid order
-        await markOrderFailedAndReleaseSlot(order._id);
+        await deleteUnpaidOrderAndReleaseSlot(order._id, 'PhonePe webhook checkout.order.failed');
       }
       return res.status(200).json({ success: true, message: 'Payment failed event received' });
     }
@@ -688,7 +696,8 @@ exports.phonePeCallback = async (req, res) => {
       });
     }
 
-    const idToVerify = orderId || merchantOrderId;
+    const existingOrder = await findOrderByPhonePeIds(merchantOrderId, orderId);
+    const idToVerify = existingOrder?.phonepeMerchantOrderId || merchantOrderId || orderId;
 
     try {
       const response = await callPhonePe({
@@ -698,9 +707,11 @@ exports.phonePeCallback = async (req, res) => {
 
       console.log('PhonePe verification response:', response.data);
 
-      if (response.data && response.data.state === 'COMPLETED') {
-        const order = await findOrderByPhonePeIds(merchantOrderId, orderId, response.data.merchantOrderId, response.data.orderId);
+      const order =
+        existingOrder ||
+        (await findOrderByPhonePeIds(merchantOrderId, orderId, response.data?.merchantOrderId, response.data?.orderId));
 
+      if (response.data && response.data.state === 'COMPLETED') {
         if (!order) {
           console.warn('Order not found during callback verification');
           return res.status(404).json({ success: false, message: 'Order not found' });
@@ -711,13 +722,18 @@ exports.phonePeCallback = async (req, res) => {
           return res.status(409).json({ success: false, message: 'Payment amount did not match. Our team will review it.' });
         }
 
-        await processOrderPayment(order, response.data.orderId || orderId, req);
+        const updatedOrder = await processOrderPayment(order, response.data.orderId || orderId, req);
         return res.json({
           success: true,
           message: 'Payment completed successfully',
-          orderId,
+          orderId: updatedOrder._id,
           status: 'COMPLETED',
+          order: updatedOrder,
         });
+      }
+
+      if (response.data?.state === 'FAILED' && order) {
+        await deleteUnpaidOrderAndReleaseSlot(order._id, 'PhonePe callback FAILED');
       }
 
       return res.json({
@@ -736,7 +752,7 @@ exports.phonePeCallback = async (req, res) => {
 };
 
 // ---------------------------------------------------------------------------
-// Status (the /payment/status page polls this)
+// Status (the /payment/status page and Checkout popup poll this)
 // ---------------------------------------------------------------------------
 exports.getPhonePeStatus = async (req, res) => {
   try {
@@ -747,46 +763,165 @@ exports.getPhonePeStatus = async (req, res) => {
 
     console.log(`Checking PhonePe status for orderId: ${orderId}`);
 
+    const order = await findOrderByPhonePeIds(orderId);
+
+    if (order && ['completed', 'pending_upfront'].includes(order.paymentStatus)) {
+      return res.json({
+        success: true,
+        status: 'COMPLETED',
+        paymentStatus: order.paymentStatus,
+        order,
+        message: 'Payment completed',
+      });
+    }
+
+    const phonepeLookupId = order?.phonepeMerchantOrderId || orderId;
+
     const response = await callPhonePe({
       method: 'get',
-      url: `${pgBase()}/checkout/v2/order/${encodeURIComponent(orderId)}/status`,
+      url: `${pgBase()}/checkout/v2/order/${encodeURIComponent(phonepeLookupId)}/status`,
     });
 
     console.log('PhonePe status response:', response.data);
 
     const state = response.data?.state;
-    const order = await findOrderByPhonePeIds(orderId, response.data?.merchantOrderId, response.data?.orderId);
+    const matchedOrder =
+      order || (await findOrderByPhonePeIds(orderId, response.data?.merchantOrderId, response.data?.orderId));
 
     if (state === 'COMPLETED') {
-      // Proactive update in case the webhook has not arrived yet
-      if (order && amountMatches(order, response.data.amount)) {
-        await processOrderPayment(order, response.data.orderId || orderId, req);
-      } else if (order) {
-        console.error(`[PAYMENT AMOUNT MISMATCH] Order ${order.customOrderId} (status check). Not marked as paid.`);
+      let finalizedOrder = matchedOrder;
+      if (matchedOrder && amountMatches(matchedOrder, response.data.amount)) {
+        finalizedOrder = await processOrderPayment(matchedOrder, response.data.orderId || orderId, req);
+      } else if (matchedOrder) {
+        console.error(`[PAYMENT AMOUNT MISMATCH] Order ${matchedOrder.customOrderId} (status check). Not marked as paid.`);
       }
 
-      const fresh = order ? await Order.findById(order._id).select('paymentStatus customOrderId') : null;
       return res.json({
         success: true,
+        status: 'COMPLETED',
         data: response.data,
-        paymentStatus: fresh?.paymentStatus,
+        paymentStatus: finalizedOrder?.paymentStatus || 'completed',
+        order: finalizedOrder,
         message: 'Payment completed',
       });
     }
 
-    if (state === 'FAILED' && order) {
-      await markOrderFailedAndReleaseSlot(order._id);
+    if (state === 'FAILED' && matchedOrder) {
+      await deleteUnpaidOrderAndReleaseSlot(matchedOrder._id, 'PhonePe status check FAILED');
     }
 
     return res.json({
       success: false,
+      status: state || 'PENDING',
       data: response.data,
-      paymentStatus: order?.paymentStatus,
+      paymentStatus: state === 'FAILED' ? 'failed' : (matchedOrder?.paymentStatus || 'pending'),
+      order: state === 'FAILED' ? null : matchedOrder,
       message: state || 'Unknown',
     });
   } catch (error) {
     console.error('PhonePe status check error:', error.response?.data || error.message);
     return res.status(500).json({ success: false, message: 'Failed to check status' });
+  }
+};
+
+// ---------------------------------------------------------------------------
+// ADMIN: verify an order's payment with PhonePe and update its status
+// ---------------------------------------------------------------------------
+exports.adminVerifyPhonePe = async (req, res) => {
+  try {
+    const order = await Order.findById(req.params.id);
+    if (!order) {
+      return res.status(404).json({ success: false, message: 'Order not found.' });
+    }
+
+    const ids = [
+      ...new Set(
+        [
+          order.phonepeMerchantOrderId,
+          ...[...(order.phonepeMerchantOrderIds || [])].reverse(),
+          order.transactionId,
+        ]
+          .filter(Boolean)
+          .map(String)
+      ),
+    ];
+
+    if (!ids.length) {
+      return res.status(400).json({ success: false, message: 'This order has no PhonePe payment attempt.' });
+    }
+
+    let found = null;
+    for (const id of ids) {
+      try {
+        const r = await callPhonePe({
+          method: 'get',
+          url: `${pgBase()}/checkout/v2/order/${encodeURIComponent(id)}/status`,
+        });
+        if (r?.data?.state === 'COMPLETED') {
+          found = r.data;
+          break;
+        }
+        if (!found) found = r?.data;
+      } catch (e) {
+        console.error('[adminVerifyPhonePe] status error for', id, e.response?.data || e.message);
+      }
+    }
+
+    if (!found) {
+      return res.status(502).json({ success: false, message: 'Could not reach PhonePe. Try again.' });
+    }
+
+    if (found.state === 'COMPLETED') {
+      if (!amountMatches(order, found.amount)) {
+        return res.status(409).json({
+          success: false,
+          message: 'PhonePe amount does not match this order. Please check it manually.',
+        });
+      }
+      await processOrderPayment(order, found.orderId, req);
+
+      await Order.updateOne(
+        { _id: order._id },
+        {
+          $push: {
+            history: {
+              action: 'payment_verified_phonepe',
+              by: 'admin',
+              note: `PhonePe state: ${found.state}`,
+            },
+          },
+        }
+      );
+
+      const fresh = await Order.findById(order._id);
+      return res.json({
+        success: true,
+        state: found.state,
+        paymentStatus: fresh.paymentStatus,
+        order: fresh,
+      });
+    }
+
+    if (found.state === 'FAILED') {
+      await deleteUnpaidOrderAndReleaseSlot(order._id, 'Admin verify confirmed FAILED');
+      return res.json({
+        success: true,
+        state: 'FAILED',
+        paymentStatus: 'failed',
+        deleted: true,
+        message: 'Payment had failed; unpaid draft order removed and slot released.',
+      });
+    }
+
+    return res.json({
+      success: true,
+      state: found.state,
+      paymentStatus: order.paymentStatus,
+      order,
+    });
+  } catch (error) {
+    console.error('adminVerifyPhonePe error:', error);
+    return res.status(500).json({ success: false, message: 'Failed to verify payment.' });
   }
 };
 
@@ -807,7 +942,7 @@ exports.refundPayment = async (req, res) => {
       data: {
         merchantRefundId,
         originalMerchantOrderId,
-        amount: Math.round(Number(amount) * 100), // paise
+        amount: Math.round(Number(amount) * 100),
       },
     });
 
