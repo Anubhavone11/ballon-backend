@@ -9,19 +9,38 @@ const cleanParam = (v) =>
 // 130429 throughput, 131056 pair rate limit, 80007 WABA rate limit, 4/17/613 API limits
 const RETRYABLE_CODES = new Set([130429, 131056, 80007, 4, 17, 613, 131000]);
 
-async function sendTemplate({ to, name, language = 'en', bodyParams = [], headerImageUrl }) {
-  const components = [];
-  if (headerImageUrl) {
-    components.push({ type: 'header', parameters: [{ type: 'image', image: { link: headerImageUrl } }] });
+const toMetaParam = (p) => {
+  if (p && typeof p === 'object') {
+    return {
+      type: 'text',
+      ...(p.paramName ? { parameter_name: p.paramName } : {}),
+      text: cleanParam(p.text ?? p.value),
+    };
   }
-  if (bodyParams.length) {
-    // Positional template ({{1}}, {{2}}...): no parameter_name
+  return { type: 'text', text: cleanParam(p) };
+};
+
+async function sendTemplate({ to, name, language = 'en', headerParams = [], bodyParams = [], headerImageUrl }) {
+  const components = [];
+
+  if (headerImageUrl) {
     components.push({
-      type: 'body',
-      parameters: bodyParams.map((t) => ({ type: 'text', text: cleanParam(t) })),
+      type: 'header',
+      parameters: [{ type: 'image', image: { link: headerImageUrl } }],
+    });
+  } else if (headerParams.length) {
+    components.push({
+      type: 'header',
+      parameters: headerParams.map(toMetaParam),
     });
   }
-  // "Call Support" is a phone-number button with a fixed number, so it needs no component.
+
+  if (bodyParams.length) {
+    components.push({
+      type: 'body',
+      parameters: bodyParams.map(toMetaParam),
+    });
+  }
 
   try {
     const r = await axios.post(
@@ -30,10 +49,17 @@ async function sendTemplate({ to, name, language = 'en', bodyParams = [], header
         messaging_product: 'whatsapp',
         to,
         type: 'template',
-        template: { name, language: { code: language }, ...(components.length ? { components } : {}) },
+        template: {
+          name,
+          language: { code: language },
+          ...(components.length ? { components } : {}),
+        },
       },
       {
-        headers: { Authorization: `Bearer ${process.env.WA_ACCESS_TOKEN}`, 'Content-Type': 'application/json' },
+        headers: {
+          Authorization: `Bearer ${process.env.WA_ACCESS_TOKEN}`,
+          'Content-Type': 'application/json',
+        },
         timeout: 15000,
       }
     );

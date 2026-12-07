@@ -2,14 +2,22 @@ const mongoose = require('mongoose');
 const { Schema } = mongoose;
 
 const VariableSchema = new Schema({
-  // Maps to {{1}}, {{2}}, {{3}} by array position
   source: {
     type: String,
-    enum: ['static', 'user.name', 'order.customOrderId', 'order.eventDateTime', 'order.totalAmount'],
+    enum: [
+      'static',
+      'user.name',
+      'order.customOrderId',
+      'order.eventDateTime',
+      'order.totalAmount',
+      'order.paymentStatus',
+      'order.deliveryAddress',
+    ],
     required: true,
   },
-  value: String,                              // used when source === 'static'
-  fallback: { type: String, default: '' },    // used if the value can't be resolved
+  value: String,
+  fallback: { type: String, default: '' },
+  paramName: { type: String, default: '' },
 }, { _id: false });
 
 const counter = () => ({
@@ -27,12 +35,14 @@ const CampaignSchema = new Schema({
   audience: {
     target: { type: String, enum: ['user', 'seller'], default: 'user' },
     kind: { type: String, enum: ['all', 'users', 'group', 'orders'], required: true },
-    ids: [Schema.Types.ObjectId],             // userIds / sellerIds / orderIds
+    ids: [Schema.Types.ObjectId],
     groupId: { type: Schema.Types.ObjectId, ref: 'UserGroup' },
   },
   whatsapp: {
     templateName: String,
     language: { type: String, default: 'en' },
+    headerImageUrl: { type: String, default: '' },
+    headerVariables: [VariableSchema],
     variables: [VariableSchema],
   },
   webPush: {
@@ -44,7 +54,7 @@ const CampaignSchema = new Schema({
     image: String,
     tag: String,
     requireInteraction: { type: Boolean, default: false },
-   actions: [{ _id: false, action: String, title: String, url: String }],
+    actions: [{ _id: false, action: String, title: String, url: String }],
   },
   status: {
     type: String,

@@ -15,7 +15,7 @@ const { sendTemplate } = require('../services/whatsappCloud');
 const { sendWebPushToDoc } = require('../notifications/webPush');
 const { normalizePhone } = require('../utils/phone');
 
-const WA_RPS = parseInt(process.env.WA_CAMPAIGN_RPS, 10) || 40;   // Meta default cap is 80/s per number
+const WA_RPS = parseInt(process.env.WA_CAMPAIGN_RPS, 10) || 40;
 const WA_CONCURRENCY = parseInt(process.env.WA_CAMPAIGN_CONCURRENCY, 10) || 10;
 
 /* ───────────── helpers ───────────── */
@@ -28,6 +28,18 @@ const chunk = (arr, n) => {
 
 const fmtDateTime = (d) =>
   d ? new Date(d).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', dateStyle: 'medium', timeStyle: 'short' }) : '';
+
+const formatOrderAddress = (order) => {
+  if (!order) return '';
+  if (typeof order.deliveryAddress === 'string') return order.deliveryAddress;
+  if (order.deliveryAddress && typeof order.deliveryAddress === 'object') {
+    const a = order.deliveryAddress;
+    return [a.street || a.addressLine1 || a.address, a.area || a.landmark, a.city, a.pincode]
+      .filter(Boolean)
+      .join(', ');
+  }
+  return [order.address, order.city, order.pincode].filter(Boolean).join(', ');
+};
 
 const isCancelled = async (id) => {
   const c = await Campaign.findById(id).select('status').lean();
@@ -47,7 +59,6 @@ async function finalizeIfDone(campaignId) {
   }
 }
 
-// Marks one channel of one recipient exactly once, then bumps campaign stats.
 async function finish(rec, channel, status, error, wamid) {
   const r = await CampaignRecipient.updateOne(
     { _id: rec._id, [`${channel}.status`]: 'pending' },
@@ -59,7 +70,6 @@ async function finish(rec, channel, status, error, wamid) {
   }
 }
 
-// {{name}} personalisation for web push text
 const render = (text, name) => String(text || '').replace(/\{\{\s*name\s*\}\}/gi, name || 'there');
 
 /* ───────────── 1) expand: audience → recipients → jobs ───────────── */
@@ -92,7 +102,7 @@ async function expand(job) {
       try {
         inserted = await CampaignRecipient.insertMany(docs, { ordered: false });
       } catch (e) {
-        if (e.insertedDocs) inserted = e.insertedDocs;       // duplicates ignored (re-run safe)
+        if (e.insertedDocs) inserted = e.insertedDocs;
         else throw e;
       }
       if (!inserted.length) continue;
@@ -125,17 +135,23 @@ async function expand(job) {
 
 /* ───────────── 2) WhatsApp: one job per recipient ───────────── */
 
-async function resolveVariables(vars, rec) {
-  const needsOrder = vars.some((v) => v.source.startsWith('order.'));
-  let order = null;
-  if (needsOrder) {
-    order = rec.ctx?.orderId
-      ? await Order.findById(rec.ctx.orderId).lean()
-      // ⚠️ Adjust 'user' and the status list to match your Order schema
-      : await Order.findOne({ user: rec.recipientId, status: { $nin: ['delivered', 'completed', 'cancelled'] } })
-          .sort({ createdAt: -1 }).lean();
+async function findOrderForRecipient(rec) {
+  if (rec.ctx?.orderId) {
+    return Order.findById(rec.ctx.orderId).lean();
   }
+  const last10 = String(rec.phone || '').replace(/\D/g, '').slice(-10);
+  const orClauses = [{ userId: rec.recipientId }, { user: rec.recipientId }];
+  if (last10.length === 10) orClauses.push({ phone: { $regex: `${last10}$` } });
 
+  return Order.findOne({
+    $or: orClauses,
+    orderStatus: { $nin: ['delivered', 'completed', 'cancelled'] },
+  })
+    .sort({ createdAt: -1 })
+    .lean();
+}
+
+async function resolveVarList(vars = [], rec, order) {
   const out = [];
   for (const v of vars) {
     let val = '';
@@ -144,20 +160,37 @@ async function resolveVariables(vars, rec) {
       case 'user.name': val = rec.name; break;
       case 'order.customOrderId': val = order?.customOrderId; break;
       case 'order.eventDateTime': val = fmtDateTime(order?.scheduledDelivery); break;
-      case 'order.totalAmount': val = order ? `₹${Number(order.totalAmount || 0).toFixed(0)}` : ''; break;
+      case 'order.totalAmount': val = order ? Number(order.totalAmount || 0).toFixed(0) : ''; break;
+      case 'order.paymentStatus': val = order?.paymentStatus || ''; break;
+      case 'order.deliveryAddress': val = formatOrderAddress(order); break;
       default: break;
     }
     val = String(val ?? '').trim() || v.fallback || '';
-    if (!val) return null; // Meta rejects empty params, so skip rather than send a broken message
-    out.push(val);
+    if (!val) return null;
+    out.push(v.paramName ? { paramName: v.paramName, text: val } : val);
   }
   return out;
+}
+
+async function resolveAllVariables(waConfig, rec) {
+  const headerVars = waConfig.headerVariables || [];
+  const bodyVars = waConfig.variables || [];
+  const needsOrder = [...headerVars, ...bodyVars].some((v) => v.source.startsWith('order.'));
+  const order = needsOrder ? await findOrderForRecipient(rec) : null;
+
+  const headerParams = await resolveVarList(headerVars, rec, order);
+  if (!headerParams) return null;
+
+  const bodyParams = await resolveVarList(bodyVars, rec, order);
+  if (!bodyParams) return null;
+
+  return { headerParams, bodyParams };
 }
 
 let waWorker;
 async function sendWhatsApp(job) {
   const rec = await CampaignRecipient.findById(job.data.rid).lean();
-  if (!rec || rec.whatsapp.status !== 'pending') return; // already handled: idempotent
+  if (!rec || rec.whatsapp.status !== 'pending') return;
 
   const c = await Campaign.findById(job.data.campaignId).lean();
   if (!c || c.status === 'cancelled') return finish(rec, 'whatsapp', 'skipped', 'cancelled');
@@ -165,25 +198,26 @@ async function sendWhatsApp(job) {
   const to = normalizePhone(rec.phone);
   if (to.length < 11) return finish(rec, 'whatsapp', 'skipped', 'no_phone');
 
-  const params = await resolveVariables(c.whatsapp.variables || [], rec);
-  if (!params) return finish(rec, 'whatsapp', 'skipped', 'missing_variable');
+  const resolved = await resolveAllVariables(c.whatsapp || {}, rec);
+  if (!resolved) return finish(rec, 'whatsapp', 'skipped', 'missing_variable');
 
   try {
     const { wamid } = await sendTemplate({
       to,
       name: c.whatsapp.templateName,
       language: c.whatsapp.language,
-      bodyParams: params,
+      headerImageUrl: c.whatsapp.headerImageUrl || undefined,
+      headerParams: resolved.headerParams,
+      bodyParams: resolved.bodyParams,
     });
     await finish(rec, 'whatsapp', 'sent', null, wamid);
   } catch (err) {
-    // Meta is throttling us: pause the whole queue, keep this job (no attempt used)
     if (err.code === 130429 || err.code === 80007) {
       await waWorker.rateLimit(30000);
       throw Worker.RateLimitError();
     }
     const lastAttempt = job.attemptsMade + 1 >= (job.opts.attempts || 1);
-    if (err.retryable && !lastAttempt) throw err; // BullMQ retries with backoff
+    if (err.retryable && !lastAttempt) throw err;
     await finish(rec, 'whatsapp', 'failed', `${err.code || err.status || ''} ${err.message}`.trim());
   }
 }
@@ -241,8 +275,6 @@ let workers = [];
 let sweepTimer = null;
 let dispatchQueue = null;
 
-// Re-queues campaigns that are stuck (server was down, Redis restarted, job lost).
-// Safe to run repeatedly: expand() claims a campaign atomically, so duplicates do nothing.
 async function recoverStuckCampaigns() {
   const stuck = await Campaign.find({
     $or: [
@@ -297,7 +329,6 @@ async function stopCampaignWorkers() {
 
 module.exports = { startCampaignWorkers, stopCampaignWorkers };
 
-// Still works standalone: `node workers/campaignWorker.js`
 if (require.main === module) {
   startCampaignWorkers().catch((e) => {
     console.error('Campaign worker failed to start', e);
