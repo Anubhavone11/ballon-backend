@@ -309,22 +309,75 @@ router.post('/logout', identifyUser, async (req, res) => { // [NEW] identifyUser
   }
 });
 
-// PUT /update-profile (Protected) — name/email only now; no password for customers
+// PUT /update-profile (Protected)
 router.put('/update-profile', auth, async (req, res) => {
-  const { name, email } = req.body;
+  const { name, email, phone, address } = req.body;
   try {
     const user = await User.findById(req.user.id);
     if (!user) return res.status(404).json({ message: 'User not found' });
 
-    if (name) user.name = name;
-    if (email) user.email = email;
+    if (typeof name === 'string' && name.trim()) {
+      user.name = name.trim();
+    }
+
+    if (typeof email === 'string') {
+      const normalizedEmail = email.trim().toLowerCase();
+      if (normalizedEmail) {
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) {
+          return res.status(400).json({ message: 'Please enter a valid email address' });
+        }
+        const existingEmail = await User.findOne({
+          email: normalizedEmail,
+          _id: { $ne: user._id },
+        });
+        if (existingEmail) {
+          return res.status(400).json({ message: 'This email is already linked to another account' });
+        }
+        user.email = normalizedEmail;
+      } else {
+        user.email = undefined;
+      }
+    }
+
+    if (typeof phone === 'string' && phone.trim()) {
+      const digits = phone.replace(/\D/g, '');
+      const normalizedPhone = digits.length === 10 ? `91${digits}` : digits;
+      if (!/^91[6-9][0-9]{9}$/.test(normalizedPhone)) {
+        return res.status(400).json({ message: 'Please enter a valid 10-digit Indian mobile number' });
+      }
+      const existingPhone = await User.findOne({
+        phone: normalizedPhone,
+        _id: { $ne: user._id },
+      });
+      if (existingPhone) {
+        return res.status(400).json({ message: 'This phone number is already linked to another account' });
+      }
+      user.phone = normalizedPhone;
+    }
+
+    if (typeof address === 'string') {
+      user.address = address.trim();
+    }
+
     await user.save();
 
-    return res.json({ message: 'Profile updated', user: { id: user._id, name: user.name, email: user.email, phone: user.phone } });
+    const cleanPhone =
+      user.phone && !user.phone.startsWith('pending-') ? user.phone : null;
+
+    return res.json({
+      message: 'Profile updated successfully',
+      user: {
+        id: user._id,
+        _id: user._id,
+        name: user.name,
+        email: user.email || null,
+        phone: cleanPhone,
+        address: user.address || '',
+      },
+    });
   } catch (err) {
-    console.error(err);
+    console.error('Error updating profile:', err);
     res.status(500).json({ message: 'Error updating profile' });
   }
 });
-
 module.exports = router;
