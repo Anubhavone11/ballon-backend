@@ -15,6 +15,9 @@ const City = require('./models/City');
 const CityDailySlot = require('./models/CityDailySlot');
 const { toISTDateString } = require('./utils/slotManager');
 
+// Admin auth middleware (used to protect admin-only routes defined in this file)
+const { auth } = require('./middleware/auth');
+
 // Route Imports
 const shoppingCartRoutes = require('./routes/shoppingcart');
 const personalizationRoutes = require('./routes/personalization');
@@ -44,10 +47,12 @@ const addonRoutes = require('./routes/addon');
 // VENDOR: vendor portal + admin vendor operations
 const vendorPortalRoutes = require('./routes/vendorPortalRoutes');
 const adminVendorOpsRoutes = require('./routes/adminVendorOpsRoutes');
-// 👇 SALESMAN: salesman portal, admin salesman ops, vendor view of salesman bookings
+// SALESMAN: salesman portal, admin salesman ops, vendor view of salesman bookings
 const salesmanPortalRoutes = require('./routes/salesmanPortalRoutes');
 const adminSalesmanRoutes = require('./routes/adminSalesmanRoutes');
 const vendorSalesBookingRoutes = require('./routes/vendorSalesBookingRoutes');
+// SUPPORT: Botpress support chat (logged-in customers only)
+const supportRoutes = require('./routes/supportRoutes');
 
 // Controllers & Global Services
 const settingsController = require('./controllers/settingsController');
@@ -129,9 +134,11 @@ const requireSecret = (name) => {
     process.exit(1);
   }
 };
+requireSecret('JWT_SECRET');          // customer + admin login tokens
 requireSecret('JWT_SECRET_SELLER');
 requireSecret('VENDOR_JWT_SECRET');   // must differ from JWT_SECRET_SELLER
-requireSecret('SALESMAN_JWT_SECRET'); // 👇 SALESMAN: must differ from the other two
+requireSecret('SALESMAN_JWT_SECRET'); // must differ from the other two
+requireSecret('SUPPORT_JWT_SECRET');  // SUPPORT: must differ from all of the above
 
 // ─── CORS Configuration ──────────────────────────────────────────────────────
 const allowedOrigins = [
@@ -190,7 +197,7 @@ const dataDir = path.join(__dirname, 'data');
 const userProductDir = path.join(dataDir, 'userproduct');
 const productUploadsDir = path.join(dataDir, 'products');
 const sellerProfilesDir = path.join(dataDir, 'seller-profiles');
-const salesmanBookingsDir = path.join(dataDir, 'salesman-bookings'); // 👇 SALESMAN
+const salesmanBookingsDir = path.join(dataDir, 'salesman-bookings');
 
 [dataDir, userProductDir, productUploadsDir, sellerProfilesDir, salesmanBookingsDir].forEach(dir => {
   if (!fs.existsSync(dir)) {
@@ -315,10 +322,27 @@ async function startServer() {
       }
     });
 
-    // 3. Attach Global Rate Limiter
+    // SUPPORT: Botpress tool calls come from Botpress servers (shared IPs),
+    // so support gets its own more generous limiter and skips the global one.
+    const supportLimiter = rateLimit({
+      windowMs: 15 * 60 * 1000,
+      max: 200,
+      standardHeaders: true,
+      legacyHeaders: false,
+      passOnStoreError: true,
+      skip: (req) => req.method === 'OPTIONS',
+      store: makeStore('rl:support:'),
+      handler: (req, res) =>
+        res.status(429).json({ success: false, message: 'Too many requests. Please try again shortly.' }),
+    });
+
+    // 3. SUPPORT routes: mounted BEFORE the global limiter
+    app.use('/api/support', supportLimiter, supportRoutes);
+
+    // 4. Attach Global Rate Limiter
     app.use('/api/', globalLimiter);
 
-    // 4. Attach Routes
+    // 5. Attach Routes
     app.use('/api/auth', authLimiter, authRoutes);
     app.use('/api/admin/auth', authLimiter, adminAuthRoutes);
     app.use('/api/notifications', require('./routes/notifications'));
@@ -404,7 +428,8 @@ async function startServer() {
       }
     });
 
-    app.put('/api/admin/slots', async (req, res) => {
+    // ADMIN ONLY (auth added)
+    app.put('/api/admin/slots', auth, async (req, res) => {
       try {
         const { city, date, maxSlots, isClosed } = req.body;
         if (!city || !date) {
@@ -443,18 +468,19 @@ async function startServer() {
     app.use('/api/admin/broadcast', require('./routes/adminCampaignRoutes'));
 
     // VENDOR: vendor portal + admin vendor tools
-    // 👇 SALESMAN bookings for vendors: this MUST be mounted BEFORE '/api/vendor-portal'
+    // SALESMAN bookings for vendors: this MUST be mounted BEFORE '/api/vendor-portal'
     app.use('/api/vendor-portal/sales-bookings', vendorSalesBookingRoutes);
     app.use('/api/vendor-portal/auth/login', authLimiter);
     app.use('/api/vendor-portal', vendorPortalRoutes);
     app.use('/api/admin/vendor-ops', adminVendorOpsRoutes);
 
-    // 👇 SALESMAN: portal (own login) + admin tools
+    // SALESMAN: portal (own login) + admin tools
     app.use('/api/salesman-portal/auth/login', authLimiter);
     app.use('/api/salesman-portal', salesmanPortalRoutes);
     app.use('/api/admin/salesman-ops', adminSalesmanRoutes);
 
-    app.patch('/api/admin/cities/:id/slot-settings', async (req, res) => {
+    // ADMIN ONLY (auth added)
+    app.patch('/api/admin/cities/:id/slot-settings', auth, async (req, res) => {
       try {
         const { dailyOrderLimit, isBookingOpen } = req.body;
         const update = {};
@@ -476,7 +502,8 @@ async function startServer() {
         return res.status(500).json({ success: false, message: err.message });
       }
     });
-app.use('/api/admin/analytics', require('./routes/analytics'));
+
+    app.use('/api/admin/analytics', require('./routes/analytics'));
     app.use('/api/addon-categories', require('./routes/addonCategoryRoutes'));
 
     // Catch-all mount for subCategoryRoutes (must stay LAST among /api routes)
@@ -493,7 +520,7 @@ app.use('/api/admin/analytics', require('./routes/analytics'));
       });
     });
 
-    // 5. Connect MongoDB
+    // 6. Connect MongoDB
     console.log('Connecting to MongoDB...');
     await mongoose.connect(MONGODB_URI, {
       serverSelectionTimeoutMS: 15000,
@@ -511,13 +538,13 @@ app.use('/api/admin/analytics', require('./routes/analytics'));
     startMatchmakingSweep();
     console.log('Matchmaking sweep job started');
 
-   if (process.env.RUN_CAMPAIGN_WORKER !== 'false') {
-  require('./workers/campaignWorker')
-    .startCampaignWorkers()
-    .catch((e) => console.error('Campaign worker failed to start:', e.message));
-}
+    if (process.env.RUN_CAMPAIGN_WORKER !== 'false') {
+      require('./workers/campaignWorker')
+        .startCampaignWorkers()
+        .catch((e) => console.error('Campaign worker failed to start:', e.message));
+    }
 
-    // 6. Listen on HTTP Port
+    // 7. Listen on HTTP Port
     httpServer.listen(PORT, () => {
       console.log(`Server is running on port ${PORT}`);
       console.log('Server is ready to accept requests');

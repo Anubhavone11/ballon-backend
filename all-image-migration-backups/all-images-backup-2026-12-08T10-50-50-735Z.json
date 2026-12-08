@@ -1,0 +1,162 @@
+[
+  {
+    "collection": "addons",
+    "id": "6ab1692c307da41d2a2a0876",
+    "fields": {
+      "image": {
+        "oldValue": "https://res.cloudinary.com/xj4npiub/image/upload/v1790011689/decoryy/addons/addon-1790011687695-231491463.png",
+        "newValue": "https://images.decoryy.com/addons/addon-1790011687695-231491463.png"
+      }
+    }
+  },
+  {
+    "collection": "addons",
+    "id": "6ab16a6b307da41d2a2a1fee",
+    "fields": {
+      "image": {
+        "oldValue": "https://res.cloudinary.com/xj4npiub/image/upload/v1790011897/decoryy/addons/addon-1790011896503-511941143.png",
+        "newValue": "https://images.decoryy.com/addons/addon-1790011896503-511941143.png"
+      }
+    }
+  },
+  {
+    "collection": "addons",
+    "id": "6ab16aa4307da41d2a2a1ffc",
+    "fields": {
+      "image": {
+        "oldValue": "https://res.cloudinary.com/xj4npiub/image/upload/v1790012027/decoryy/addons/addon-1790012025774-14709998.png",
+        "newValue": "https://images.decoryy.com/addons/addon-1790012025774-14709998.png"
+      }
+    }
+  },
+  {
+    "collection": "addons",
+    "id": "6ab16ae2307da41d2a2a2024",
+    "fields": {
+      "image": {
+        "oldValue": "https://res.cloudinary.com/xj4npiub/image/upload/v1790012127/decoryy/addons/addon-1790012126216-536745078.png",
+        "newValue": "https://images.decoryy.com/addons/addon-1790012126216-536745078.png"
+      }
+    }
+  },
+  {
+    "collection": "addons",
+    "id": "6ab170c6307da41d2a2a525d",
+    "fields": {
+      "image": {
+        "oldValue": "https://res.cloudinary.com/xj4npiub/image/upload/v1790013780/decoryy/addons/addon-1790013778882-964721140.webp",
+        "newValue": "https://images.decoryy.com/addons/addon-1790013778882-964721140.webp"
+      }
+    }
+  },
+  {
+    "collection": "addons",
+    "id": "6ab1730a307da41d2a2a75ca",
+    "fields": {
+      "image": {
+        "oldValue": "https://res.cloudinary.com/xj4npiub/image/upload/v1790014215/decoryy/addons/addon-1790014214499-466095715.webp",
+        "newValue": "https://images.decoryy.com/addons/addon-1790014214499-466095715.webp"
+      }
+    }
+  },
+  {
+    "collection": "addons",
+    "id": "6ab1748f307da41d2a2a7718",
+    "fields": {
+      "image": {
+        "oldValue": "https://res.cloudinary.com/xj4npiub/image/upload/v1790014530/decoryy/addons/addon-1790014529092-410407228.webp",
+        "newValue": "https://images.decoryy.com/addons/addon-1790014529092-410407228.webp"
+      }
+    }
+  },
+  {
+    "collection": "addons",
+    "id": "6ab17629307da41d2a2a77af",
+    "fields": {
+      "image": {
+        "oldValue": "https://res.cloudinary.com/xj4npiub/image/upload/v1790014874/decoryy/addons/addon-1790014873025-708911570.webp",
+        "newValue": "https://images.decoryy.com/addons/addon-1790014873025-708911570.webp"
+      }
+    }
+  },
+  {
+    "collection": "addons",
+    "id": "6afdff1c3c6f6fb60f4c013e",
+    "fields": {
+      "image": {
+        "oldValue": "https://res.cloudinary.com/xj4npiub/image/upload/v1795030808/decoryy/addons/addon-1795030807686-64085862.webp",
+        "newValue": "https://images.decoryy.com/addons/addon-1795030807686-64085862.webp"
+      }
+    }
+  },
+  {
+    "collection": "banners",
+    "id": "6a7244e0fafd206f5816e086",
+    "fields": {
+      "image": {
+        "oldValue": "https://res.cloudinary.com/xj4npiub/image/upload/v1789584269/decoryy/uploads/file-1789584268291-283757788.webp",
+        "newValue": "https://images.decoryy.com/uploads/file-1789584268291-283757788.webp"
+      }
+    }
+  },
+  {
+    "collection": "banners",
+    "id": "6a7a11c187929056e8783fd5",
+    "fields": {
+      "image": {
+        "oldValue": "https://res.cloudinary.com/xj4npiub/image/upload/v1786384832/decoryy/uploads/file-1786384831614-950269123.webp",
+        "newValue": "https://images.decoryy.com/uploads/file-1786384831614-950269123.webp"
+      }
+    }
+  },
+  {
+    "collection": "banners",
+    "id": "6aaae17c43cec5b338a77d81",
+    "fields": {
+      "image": {
+        "oldValue": "https://res.cloudinary.com/xj4npiub/image/upload/v1789583739/decoryy/uploads/file-1789583738469-695050350.webp",
+        "newValue": "https://images.decoryy.com/uploads/file-1789583738469-695050350.webp"
+      }
+    }
+  },
+  {
+    "collection": "banners",
+    "id": "6aac036343cec5b338ae2133",
+    "fields": {
+      "image": {
+        "oldValue": "https://res.cloudinary.com/xj4npiub/image/upload/v1789657954/decoryy/uploads/file-1789657953017-32622531.webp",
+        "newValue": "https://images.decoryy.com/uploads/file-1789657953017-32622531.webp"
+      }
+    }
+  },
+  {
+    "collection": "herocarousels",
+    "id": "6aaae50f43cec5b338a7ba14",
+    "fields": {
+      "image": {
+        "oldValue": "https://res.cloudinary.com/xj4npiub/image/upload/v1789584655/decoryy/hero-carousel/carousel-1789584653931-348791844.webp",
+        "newValue": "https://images.decoryy.com/hero-carousel/carousel-1789584653931-348791844.webp"
+      }
+    }
+  },
+  {
+    "collection": "herocarousels",
+    "id": "6aaae54a43cec5b338a7ba3c",
+    "fields": {
+      "image": {
+        "oldValue": "https://res.cloudinary.com/xj4npiub/image/upload/v1789584713/decoryy/hero-carousel/carousel-1789584712510-24415119.webp",
+        "newValue": "https://images.decoryy.com/hero-carousel/carousel-1789584712510-24415119.webp"
+      }
+    }
+  },
+  {
+    "collection": "herocarousels",
+    "id": "6aac049043cec5b338ae3ab7",
+    "fields": {
+      "image": {
+        "oldValue": "https://res.cloudinary.com/xj4npiub/image/upload/v1789658255/decoryy/hero-carousel/carousel-1789658254397-473953024.webp",
+        "newValue": "https://images.decoryy.com/hero-carousel/carousel-1789658254397-473953024.webp"
+      }
+    }
+  }
+]
