@@ -102,6 +102,12 @@ const orderSchema = new mongoose.Schema({
 
   upfrontAmount: { type: Number, default: 0, min: 0 },
   remainingAmount: { type: Number, default: 0, min: 0 },
+
+  // Separate Salesman vs Vendor Collection Tracking
+  salesmanAdvance: { type: Number, default: 0, min: 0 },
+  collectedFromVendor: { type: Boolean, default: false },
+  collectedFromVendorAt: { type: Date, default: null },
+
   sellerToken: { type: String, required: false },
   commission: { type: Number, default: 0 },
   transactionId: { type: String, required: false },
@@ -144,7 +150,7 @@ orderSchema.pre('validate', function (next) {
       (_, h1, m1 = '00', mer1, h2, m2 = '00') => {
         const startMer = mer1.toUpperCase();
         const endMer = startMer === 'AM' && Number(h2) < Number(h1) ? 'PM' : startMer;
-        return `${h1}:${m1} ${startMer} -${h2}:${m2}${endMer}`;
+        return `${h1}:${m1} ${startMer} - ${h2}:${m2} ${endMer}`;
       }
     );
   }
@@ -158,6 +164,12 @@ orderSchema.pre('validate', function (next) {
     const paid = Math.min(Math.max(0, Number(this.upfrontAmount || 0)), this.finalTotal);
     this.upfrontAmount = paid;
     this.remainingAmount = Math.max(0, this.finalTotal - paid);
+
+    // Lock in initial salesman advance on creation so vendor updates never overwrite it
+    if (this.isNew && (!this.salesmanAdvance || this.salesmanAdvance === 0)) {
+      this.salesmanAdvance = paid;
+    }
+
     if (!['refund_pending', 'refunded', 'failed'].includes(this.paymentStatus)) {
       this.paymentStatus =
         this.remainingAmount === 0 && this.finalTotal > 0

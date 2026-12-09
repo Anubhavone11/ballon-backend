@@ -237,6 +237,25 @@ const getCityDateAvailability = async (cityName, dateStr) => {
   };
 };
 
+// Extract initial advance collected directly by salesman (never overwritten by vendor collection)
+const resolveSalesmanAdvance = (o, totalAmount, isVendorPaid) => {
+  if (typeof o.salesmanAdvance === 'number' && !Number.isNaN(o.salesmanAdvance)) {
+    return Math.min(totalAmount, Math.max(0, o.salesmanAdvance));
+  }
+  if (Array.isArray(o.history)) {
+    const payEntries = o.history.filter((h) => h.by === 'salesman' && h.action === 'payment' && h.note);
+    if (payEntries.length > 0) {
+      const m = String(payEntries[payEntries.length - 1].note).match(/₹\s*(\d+(?:\.\d+)?)/);
+      if (m) return Math.min(totalAmount, Math.max(0, Number(m[1])));
+    }
+  }
+  const upfront = Number(o.upfrontAmount || 0);
+  if (isVendorPaid && !o.collectedFromVendor && upfront >= totalAmount) {
+    return 0;
+  }
+  return Math.min(totalAmount, Math.max(0, upfront));
+};
+
 // Unified Clickable Template DTO
 const toTemplate = (doc) => {
   const o = doc && doc.toObject ? doc.toObject() : doc;
@@ -255,9 +274,20 @@ const toTemplate = (doc) => {
   const rawPay = String(o.paymentStatus || '').trim().toLowerCase();
   const isPaid = rawPay === 'completed' || rawPay === 'paid';
 
-  // If marked Paid/completed, full amount has been collected even if upfrontAmount was 0 (e.g. Cash collected on completion)
+  // Customer-level payment figures (for Vendor & Admin order views)
   const advancePaid = isPaid ? totalAmount : Number(o.upfrontAmount || 0);
   const balance = isPaid ? 0 : Math.max(0, totalAmount - advancePaid);
+
+  // Separate Salesman vs Vendor collection tracking
+  const salesmanAdvance = resolveSalesmanAdvance(o, totalAmount, isPaid);
+  const vendorDue = Math.max(0, totalAmount - salesmanAdvance);
+  const vendorCollectedCustomer = Boolean(
+    isPaid || o.fullPaymentCollected || (vendorDue > 0 && Number(o.remainingAmount ?? vendorDue) === 0)
+  );
+  const collectedFromVendor = vendorDue === 0 ? true : Boolean(o.collectedFromVendor);
+  const salesmanCollected = salesmanAdvance + (collectedFromVendor ? vendorDue : 0);
+  const pendingFromVendor = vendorCollectedCustomer && !collectedFromVendor ? vendorDue : 0;
+  const pendingFromCustomer = !vendorCollectedCustomer ? vendorDue : 0;
 
   let paymentLabel = 'Pending';
   if (isPaid || (totalAmount > 0 && balance === 0)) {
@@ -293,6 +323,14 @@ const toTemplate = (doc) => {
     totalAmount,
     advancePaid,
     balance,
+    salesmanAdvance,
+    salesmanCollected,
+    vendorDue,
+    vendorCollectedCustomer,
+    collectedFromVendor,
+    collectedFromVendorAt: o.collectedFromVendorAt || null,
+    pendingFromVendor,
+    pendingFromCustomer,
     paymentMode: o.paymentMethod,
     paymentStatus: paymentLabel,
     rawPaymentStatus: o.paymentStatus,
@@ -321,6 +359,7 @@ const ping = (req, event, orderId) => {
 };
 
 // Performance & Monthly Trend grouped by salesman from Order collection
+// Strictly counts salesman's own collected amount (advance + vendor settlements marked collectedFromVendor)
 const performanceBySalesman = async (match = {}) => {
   const baseMatch = {
     createdBySalesman: { $ne: null },
@@ -329,8 +368,55 @@ const performanceBySalesman = async (match = {}) => {
 
   const isCompletedExpr = { $in: [{ $toLower: { $ifNull: ['$orderStatus', ''] } }, ['delivered', 'completed']] };
   const isCancelledExpr = { $eq: [{ $toLower: { $ifNull: ['$orderStatus', ''] } }, 'cancelled'] };
-  const isPaidExpr = { $in: [{ $toLower: { $ifNull: ['$paymentStatus', ''] } }, ['completed', 'paid']] };
-  const collectedExpr = { $cond: [isPaidExpr, '$totalAmount', { $ifNull: ['$upfrontAmount', 0] }] };
+  const isPaidExpr = {
+    $or: [
+      { $in: [{ $toLower: { $ifNull: ['$paymentStatus', ''] } }, ['completed', 'paid']] },
+      { $eq: ['$fullPaymentCollected', true] },
+      { $eq: ['$remainingAmount', 0] },
+    ],
+  };
+
+  const totalExpr = { $ifNull: ['$finalTotal', { $ifNull: ['$totalAmount', 0] }] };
+
+  const salesmanAdvExpr = {
+    $cond: [
+      { $ne: ['$salesmanAdvance', null] },
+      { $min: [totalExpr, { $max: [0, '$salesmanAdvance'] }] },
+      {
+        $cond: [
+          {
+            $and: [
+              isPaidExpr,
+              { $ne: ['$collectedFromVendor', true] },
+              { $gte: [{ $ifNull: ['$upfrontAmount', 0] }, totalExpr] },
+            ],
+          },
+          0,
+          { $min: [totalExpr, { $max: [0, { $ifNull: ['$upfrontAmount', 0] }] }] },
+        ],
+      },
+    ],
+  };
+
+  const vendorDueExpr = { $max: [0, { $subtract: [totalExpr, salesmanAdvExpr] }] };
+  const collectedFromVendorExpr = {
+    $or: [
+      { $eq: ['$collectedFromVendor', true] },
+      { $lte: [vendorDueExpr, 0] },
+    ],
+  };
+
+  const salesmanCollectedExpr = {
+    $add: [salesmanAdvExpr, { $cond: [collectedFromVendorExpr, vendorDueExpr, 0] }],
+  };
+
+  const pendingFromVendorExpr = {
+    $cond: [{ $and: [isPaidExpr, { $not: [collectedFromVendorExpr] }] }, vendorDueExpr, 0],
+  };
+
+  const pendingFromCustomerExpr = {
+    $cond: [{ $not: [isPaidExpr] }, vendorDueExpr, 0],
+  };
 
   const [rows, monthlyTrend] = await Promise.all([
     Order.aggregate([
@@ -346,8 +432,11 @@ const performanceBySalesman = async (match = {}) => {
               $cond: [{ $and: [{ $not: [isCompletedExpr] }, { $not: [isCancelledExpr] }] }, 1, 0],
             },
           },
-          revenue: { $sum: { $cond: [{ $not: [isCancelledExpr] }, '$totalAmount', 0] } },
-          collected: { $sum: { $cond: [{ $not: [isCancelledExpr] }, collectedExpr, 0] } },
+          revenue: { $sum: { $cond: [{ $not: [isCancelledExpr] }, totalExpr, 0] } },
+          collected: { $sum: { $cond: [{ $not: [isCancelledExpr] }, salesmanCollectedExpr, 0] } },
+          salesmanCollected: { $sum: { $cond: [{ $not: [isCancelledExpr] }, salesmanCollectedExpr, 0] } },
+          pendingFromVendor: { $sum: { $cond: [{ $not: [isCancelledExpr] }, pendingFromVendorExpr, 0] } },
+          pendingFromCustomer: { $sum: { $cond: [{ $not: [isCancelledExpr] }, pendingFromCustomerExpr, 0] } },
         },
       },
       { $lookup: { from: Salesman.collection.name, localField: '_id', foreignField: '_id', as: 's' } },
@@ -368,6 +457,9 @@ const performanceBySalesman = async (match = {}) => {
           cancelled: 1,
           revenue: 1,
           collected: 1,
+          salesmanCollected: 1,
+          pendingFromVendor: 1,
+          pendingFromCustomer: 1,
           pending: { $max: [0, { $subtract: ['$revenue', '$collected'] }] },
           activeBookings: { $subtract: ['$total', '$cancelled'] },
         },
@@ -385,8 +477,10 @@ const performanceBySalesman = async (match = {}) => {
           total: { $sum: 1 },
           completed: { $sum: { $cond: [isCompletedExpr, 1, 0] } },
           cancelled: { $sum: { $cond: [isCancelledExpr, 1, 0] } },
-          revenue: { $sum: { $cond: [{ $not: [isCancelledExpr] }, '$totalAmount', 0] } },
-          collected: { $sum: { $cond: [{ $not: [isCancelledExpr] }, collectedExpr, 0] } },
+          revenue: { $sum: { $cond: [{ $not: [isCancelledExpr] }, totalExpr, 0] } },
+          collected: { $sum: { $cond: [{ $not: [isCancelledExpr] }, salesmanCollectedExpr, 0] } },
+          pendingFromVendor: { $sum: { $cond: [{ $not: [isCancelledExpr] }, pendingFromVendorExpr, 0] } },
+          pendingFromCustomer: { $sum: { $cond: [{ $not: [isCancelledExpr] }, pendingFromCustomerExpr, 0] } },
         },
       },
       { $sort: { _id: -1 } },
@@ -410,9 +504,24 @@ const performanceBySalesman = async (match = {}) => {
       activeBookings: a.activeBookings + r.activeBookings,
       revenue: a.revenue + r.revenue,
       collected: a.collected + r.collected,
+      salesmanCollected: a.salesmanCollected + r.salesmanCollected,
+      pendingFromVendor: a.pendingFromVendor + r.pendingFromVendor,
+      pendingFromCustomer: a.pendingFromCustomer + r.pendingFromCustomer,
       pending: a.pending + r.pending,
     }),
-    { total: 0, confirmed: 0, completed: 0, cancelled: 0, activeBookings: 0, revenue: 0, collected: 0, pending: 0 }
+    {
+      total: 0,
+      confirmed: 0,
+      completed: 0,
+      cancelled: 0,
+      activeBookings: 0,
+      revenue: 0,
+      collected: 0,
+      salesmanCollected: 0,
+      pendingFromVendor: 0,
+      pendingFromCustomer: 0,
+      pending: 0,
+    }
   );
 
   totals.completionRate =
@@ -432,6 +541,8 @@ const performanceBySalesman = async (match = {}) => {
       cancelled: m.cancelled,
       revenue: m.revenue,
       collected: m.collected,
+      pendingFromVendor: m.pendingFromVendor,
+      pendingFromCustomer: m.pendingFromCustomer,
       pending: Math.max(0, m.revenue - m.collected),
     })),
   };
