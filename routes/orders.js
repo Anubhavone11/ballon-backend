@@ -86,18 +86,35 @@ router.get('/json', authenticateToken, isAdmin, async (req, res) => {
   }
 });
 
-// Customer: orders of the logged-in user, matched by phone number
-// Excludes unpaid/failed online payment attempts so failed payments don't show as orders
+const escapeRegex = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+// Customer: orders of the logged-in user (by phone, email or user id)
 router.get('/user/history', userAuth, async (req, res) => {
   try {
-    const digits = String(req.user?.phone || '').replace(/\D/g, '');
-    if (digits.length < 10) {
+    const u = req.user || {};
+    const conditions = [];
+
+    // Phone (skip Google placeholder "pending-...")
+    const rawPhone = String(u.phone || '');
+    if (rawPhone && !rawPhone.startsWith('pending-')) {
+      const digits = rawPhone.replace(/\D/g, '');
+      if (digits.length >= 10) {
+        const last10 = digits.slice(-10);
+        // Schema stores 10 digits, but keep old formats for safety
+        conditions.push({ phone: { $in: [last10, `91${last10}`, `+91${last10}`] } });
+      }
+    }
+
+    // Email (schema stores it lowercased, so plain equality works and uses the index)
+    const email = String(u.email || '').trim().toLowerCase();
+    if (email) conditions.push({ email });
+
+    if (conditions.length === 0) {
       return res.json({ success: true, orders: [] });
     }
 
-    const last10 = digits.slice(-10);
     const orders = await Order.find({
-      phone: { $in: [last10, `91${last10}`, `+91${last10}`] },
+      $or: conditions,
       $nor: [UNPAID_ONLINE_FILTER],
     }).sort({ createdAt: -1 });
 
@@ -107,7 +124,6 @@ router.get('/user/history', userAuth, async (req, res) => {
     res.status(500).json({ success: false, message: 'Failed to fetch orders' });
   }
 });
-
 // Create order (COD)
 router.post("/", createOrder);
 
