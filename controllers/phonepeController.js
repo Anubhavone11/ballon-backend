@@ -13,6 +13,7 @@ const { emit } = require('../notifications');
 const {
   sendOrderConfirmationEmail,
   sendOrderConfirmationWhatsApp,
+  sendPaymentReceivedWhatsApp,
   sanitizeItems,
   checkAvailability,
 } = require('./orderController');
@@ -575,12 +576,17 @@ const processOrderPayment = async (order, phonepeOrderId, req) => {
       }
     }
 
+    // Notifications: Email + Payment Received WP + Order Confirmation WP
     sendOrderConfirmationEmail(claimed).catch((err) =>
       console.error('[processOrderPayment] Email notification failed:', err.message)
+    );
+    sendPaymentReceivedWhatsApp(claimed).catch((err) =>
+      console.error('[processOrderPayment] Payment received WhatsApp failed:', err.message)
     );
     sendOrderConfirmationWhatsApp(claimed).catch((err) =>
       console.error('[processOrderPayment] WhatsApp notification failed:', err.message)
     );
+
     try {
       emit('order.created', { order: claimed, req, seller, commission });
     } catch (err) {

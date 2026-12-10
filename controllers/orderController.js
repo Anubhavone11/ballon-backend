@@ -50,6 +50,27 @@ const formatScheduledDelivery = (scheduledDelivery) => {
   };
 };
 
+// Format delivery date/time consistently in IST for WhatsApp templates
+const formatIstDeliveryText = (scheduledDelivery) => {
+  if (!scheduledDelivery) return 'your scheduled date';
+  const d = new Date(scheduledDelivery);
+  if (isNaN(d.getTime())) return 'your scheduled date';
+  return d.toLocaleString('en-IN', {
+    timeZone: 'Asia/Kolkata',
+    dateStyle: 'medium',
+    timeStyle: 'short',
+  });
+};
+
+// Check if a given Date falls on today's calendar date in IST
+const isTodayInIST = (dateInput) => {
+  if (!dateInput) return false;
+  const d = new Date(dateInput);
+  if (isNaN(d.getTime())) return false;
+  const fmt = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }); // YYYY-MM-DD
+  return fmt.format(d) === fmt.format(new Date());
+};
+
 // Normalize phone to country code + number without '+' or symbols
 const normalizePhone = (rawPhone) => {
   const clean = String(rawPhone || '').replace(/\D/g, '');
@@ -119,7 +140,6 @@ const deleteOrder = async (req, res) => {
     });
   }
 };
-// Add right after deleteOrder in controllers/orderController.js:
 
 // Clean up an unpaid online order when PhonePe payment fails or user cancels popup.
 // Safe: refuses to touch any order whose paymentStatus is 'completed' or 'pending_upfront'.
@@ -183,7 +203,7 @@ const cleanupFailedOnlineOrder = async (req, res) => {
   }
 };
 
-// Optional: Run on a timer (e.g., every 10 mins) to free slots from users who closed browser mid-payment
+// Run on a timer (e.g., every 10 mins) to free slots from users who closed browser mid-payment
 const expireAbandonedOnlineOrders = async (maxAgeMinutes = 20) => {
   try {
     const cutoff = new Date(Date.now() - maxAgeMinutes * 60 * 1000);
@@ -216,80 +236,46 @@ const WHATSAPP_PAYMENT_LABELS = {
   refunded: 'Refunded',
 };
 
-// Send Order Confirmation via WhatsApp Cloud API
-const sendOrderConfirmationWhatsApp = async (order) => {
+// Generic Meta WhatsApp template sender for order lifecycle events
+const sendOrderTemplateWhatsApp = async (order, templateName, bodyParams) => {
   let payload = null;
 
   try {
     if (!process.env.WA_PHONE_NUMBER_ID || !process.env.WA_ACCESS_TOKEN) {
       console.error(
-        `[WhatsApp] Skipping order #${order.customOrderId}: ` +
+        `[WhatsApp] Skipping "${templateName}" for #${order?.customOrderId}: ` +
           `WA_PHONE_NUMBER_ID or WA_ACCESS_TOKEN is not set in the environment.`
       );
       return false;
     }
 
-    if (!order.phone) {
+    if (!order?.phone) {
       console.warn(
-        `[WhatsApp] Skipping order #${order.customOrderId}: ` +
-          `No phone number on the saved order (order.phone is falsy).`
+        `[WhatsApp] Skipping "${templateName}" for #${order?.customOrderId}: ` +
+          `No phone number on the order.`
       );
       return false;
     }
 
     const recipientPhone = normalizePhone(order.phone);
-
-    console.log(
-      `[WhatsApp] Order #${order.customOrderId} — raw phone="${order.phone}" ` +
-        `normalized="${recipientPhone}" (length=${recipientPhone.length})`
-    );
-
     if (recipientPhone.length < 11 || recipientPhone.length > 13) {
       console.warn(
-        `[WhatsApp] Order #${order.customOrderId}: normalized phone ` +
+        `[WhatsApp] "${templateName}" for #${order.customOrderId}: normalized phone ` +
           `"${recipientPhone}" has an unexpected length — message will likely fail silently on Meta's side.`
       );
     }
-
-    // Delivery text formatting
-    let deliveryText = 'Standard Delivery';
-    if (order.scheduledDelivery) {
-      const d = new Date(order.scheduledDelivery);
-      deliveryText = d.toLocaleString('en-IN', {
-        timeZone: 'Asia/Kolkata',
-        dateStyle: 'medium',
-        timeStyle: 'short',
-      });
-    }
-
-    // Single-line address formatting (Meta rejects multi-line values in body params)
-    const addr = order.address || {};
-    const street = addr.street || '';
-    const city = addr.city ? `, ${addr.city}` : '';
-    const pincode = addr.pincode ? ` - ${addr.pincode}` : '';
-    const fullAddress = `${street}${city}${pincode}`.trim() || 'Address on file';
-
-    // Payment label mapping
-    const paymentLabel = WHATSAPP_PAYMENT_LABELS[order.paymentStatus] || order.paymentStatus || 'Pending';
 
     payload = {
       messaging_product: 'whatsapp',
       to: recipientPhone,
       type: 'template',
       template: {
-        name: 'decoryy_order_confirmation',
+        name: templateName,
         language: { code: 'en' },
         components: [
           {
             type: 'body',
-            parameters: [
-              { type: 'text', text: order.customerName || 'Customer' },          // {{1}}
-              { type: 'text', text: String(order.customOrderId) },               // {{2}}
-              { type: 'text', text: Number(order.totalAmount || 0).toFixed(2) }, // {{3}}
-              { type: 'text', text: paymentLabel },                              // {{4}}
-              { type: 'text', text: deliveryText },                              // {{5}}
-              { type: 'text', text: fullAddress },                               // {{6}}
-            ],
+            parameters: bodyParams.map((val) => ({ type: 'text', text: String(val) })),
           },
         ],
       },
@@ -307,13 +293,13 @@ const sendOrderConfirmationWhatsApp = async (order) => {
     );
 
     console.log(
-      `[WhatsApp] Order confirmation sent for #${order.customOrderId}:`,
+      `[WhatsApp] Sent "${templateName}" for #${order.customOrderId}:`,
       response.data?.messages?.[0]?.id
     );
     return true;
   } catch (err) {
     console.error(
-      `[WhatsApp] Failed to send order notification for #${order?.customOrderId}:`,
+      `[WhatsApp] Failed "${templateName}" for #${order?.customOrderId}:`,
       JSON.stringify(err.response?.data || { message: err.message }, null, 2)
     );
     if (payload) {
@@ -323,86 +309,98 @@ const sendOrderConfirmationWhatsApp = async (order) => {
   }
 };
 
+// Trigger 1: Payment done -> decoryy_payment_received
+// Template: Hi {{1}}, we have received your payment of ₹{{2}} for Decoryy order #{{3}}. Your decoration slot for {{4}} is locked in!
+const sendPaymentReceivedWhatsApp = async (order) => {
+  const paidAmount =
+    order.paymentMethod === 'cod' && Number(order.upfrontAmount) > 0
+      ? Number(order.upfrontAmount)
+      : Number(order.totalAmount || 0);
+
+  return sendOrderTemplateWhatsApp(order, 'decoryy_payment_received', [
+    order.customerName || 'Customer',
+    paidAmount.toFixed(2),
+    order.customOrderId,
+    formatIstDeliveryText(order.scheduledDelivery),
+  ]);
+};
+
+// Trigger 2: Send Order Confirmation via WhatsApp Cloud API (6 details)
+const sendOrderConfirmationWhatsApp = async (order) => {
+  const deliveryText = order.scheduledDelivery
+    ? formatIstDeliveryText(order.scheduledDelivery)
+    : 'Standard Delivery';
+
+  const addr = order.address || {};
+  const street = addr.street || '';
+  const city = addr.city ? `, ${addr.city}` : '';
+  const pincode = addr.pincode ? ` - ${addr.pincode}` : '';
+  const fullAddress = `${street}${city}${pincode}`.trim() || 'Address on file';
+
+  const paymentLabel =
+    WHATSAPP_PAYMENT_LABELS[order.paymentStatus] || order.paymentStatus || 'Pending';
+
+  return sendOrderTemplateWhatsApp(order, 'decoryy_order_confirmation', [
+    order.customerName || 'Customer',          // {{1}}
+    String(order.customOrderId),               // {{2}}
+    Number(order.totalAmount || 0).toFixed(2), // {{3}}
+    paymentLabel,                              // {{4}}
+    deliveryText,                              // {{5}}
+    fullAddress,                               // {{6}}
+  ]);
+};
+
+// Trigger 3: Order confirmed & event is today -> decoryy_event_day_reminder
+// Template: Hi {{1}}, today is the big day! 🎉 Reminder: Your Decoryy decoration setup (#{{2}}) is scheduled for {{3}}.
+const sendEventDayReminderWhatsApp = async (order) => {
+  return sendOrderTemplateWhatsApp(order, 'decoryy_event_day_reminder', [
+    order.customerName || 'Customer',
+    order.customOrderId,
+    formatIstDeliveryText(order.scheduledDelivery),
+  ]);
+};
+
 // Send Order Status Update via WhatsApp Cloud API
 const sendOrderStatusWhatsApp = async (order) => {
-  let payload = null;
+  const formattedStatus = String(order.orderStatus || 'updated')
+    .replace(/_/g, ' ')
+    .replace(/\b\w/g, (char) => char.toUpperCase());
 
+  return sendOrderTemplateWhatsApp(order, 'decoryy_order_status', [
+    order.customerName || 'Customer', // {{1}}
+    String(order.customOrderId),      // {{2}}
+    formattedStatus,                  // {{3}}
+  ]);
+};
+
+// Scheduled job: Finds all confirmed orders scheduled for today (IST) that haven't received a reminder yet
+const sendTodaysEventReminders = async () => {
   try {
-    if (!process.env.WA_PHONE_NUMBER_ID || !process.env.WA_ACCESS_TOKEN) {
-      console.error(
-        `[WhatsApp] Skipping status update for #${order.customOrderId}: ` +
-          `WA_PHONE_NUMBER_ID or WA_ACCESS_TOKEN is not set in the environment.`
+    const todayStr = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date());
+    const startOfDayIST = new Date(`${todayStr}T00:00:00.000+05:30`);
+    const endOfDayIST = new Date(`${todayStr}T23:59:59.999+05:30`);
+
+    const dueOrders = await Order.find({
+      orderStatus: 'confirmed',
+      eventDayReminderSent: { $ne: true },
+      scheduledDelivery: { $gte: startOfDayIST, $lte: endOfDayIST },
+    });
+
+    for (const order of dueOrders) {
+      const claimed = await Order.findOneAndUpdate(
+        { _id: order._id, eventDayReminderSent: { $ne: true } },
+        { $set: { eventDayReminderSent: true } },
+        { new: true }
       );
-      return false;
-    }
+      if (!claimed) continue;
 
-    if (!order.phone) {
-      console.warn(
-        `[WhatsApp] Skipping status update for #${order.customOrderId}: ` +
-          `No phone number on the order.`
-      );
-      return false;
-    }
-
-    const recipientPhone = normalizePhone(order.phone);
-
-    if (recipientPhone.length < 11 || recipientPhone.length > 13) {
-      console.warn(
-        `[WhatsApp] Status update for #${order.customOrderId}: normalized phone ` +
-          `"${recipientPhone}" has an unexpected length.`
-      );
-    }
-
-    // Format status nicely (e.g., "out_for_delivery" -> "Out For Delivery")
-    const formattedStatus = String(order.orderStatus || 'updated')
-      .replace(/_/g, ' ')
-      .replace(/\b\w/g, (char) => char.toUpperCase());
-
-    payload = {
-      messaging_product: 'whatsapp',
-      to: recipientPhone,
-      type: 'template',
-      template: {
-        name: 'decoryy_order_status', // Create & approve this template in Meta WhatsApp Manager
-        language: { code: 'en' },
-        components: [
-          {
-            type: 'body',
-            parameters: [
-              { type: 'text', text: order.customerName || 'Customer' }, // {{1}}
-              { type: 'text', text: String(order.customOrderId) },      // {{2}}
-              { type: 'text', text: formattedStatus },                  // {{3}}
-            ],
-          },
-        ],
-      },
-    };
-
-    const response = await axios.post(
-      `https://graph.facebook.com/v23.0/${process.env.WA_PHONE_NUMBER_ID}/messages`,
-      payload,
-      {
-        headers: {
-          Authorization: `Bearer ${process.env.WA_ACCESS_TOKEN}`,
-          'Content-Type': 'application/json',
-        },
+      const sent = await sendEventDayReminderWhatsApp(claimed);
+      if (!sent) {
+        await Order.updateOne({ _id: claimed._id }, { $set: { eventDayReminderSent: false } });
       }
-    );
-
-    console.log(
-      `[WhatsApp] Status update (${formattedStatus}) sent for #${order.customOrderId}:`,
-      response.data?.messages?.[0]?.id
-    );
-    return true;
-  } catch (err) {
-    console.error(
-      `[WhatsApp] Failed to send status update for #${order?.customOrderId}:`,
-      JSON.stringify(err.response?.data || { message: err.message }, null, 2)
-    );
-    if (payload) {
-      console.error('[WhatsApp] Status payload that failed:', JSON.stringify(payload, null, 2));
     }
-    return false;
+  } catch (err) {
+    console.error('[EventReminder] Error sending today event reminders:', err.message);
   }
 };
 
@@ -411,10 +409,8 @@ const MAX_LINE_ITEMS = 20;   // different packages in one order
 const MAX_QTY_PER_ITEM = 10; // quantity of one package
 const OBJECT_ID_RE = /^[a-f\d]{24}$/i;
 
-// City-specific pricing (cityPrices) is resolved below, so DB prices can be enforced safely.
 const ENFORCE_DB_PRICES = true;
 
-// Resolves effective price for a product in a given city (cityPrices override -> base price)
 const getEffectiveProductPrice = (product, cityIdStr) => {
   if (cityIdStr && Array.isArray(product.cityPrices) && product.cityPrices.length > 0) {
     const cityOverride = product.cityPrices.find(
@@ -427,7 +423,6 @@ const getEffectiveProductPrice = (product, cityIdStr) => {
   return Number(product.price);
 };
 
-// Validates every line, merges duplicates of the same product, caps sizes.
 const sanitizeItems = (rawItems) => {
   if (!Array.isArray(rawItems) || rawItems.length === 0) {
     return { error: 'Items array is required and must not be empty.' };
@@ -470,7 +465,6 @@ const sanitizeItems = (rawItems) => {
   return { items: list };
 };
 
-// One DB round trip for all products: exists, active, in stock, enough quantity, city availability & city price.
 const checkAvailability = async (items, cityName = '') => {
   const ids = items.filter((i) => i.productId).map((i) => i.productId);
   if (!ids.length) return { ok: true, products: new Map() };
@@ -539,7 +533,6 @@ const checkAvailability = async (items, cityName = '') => {
   return { ok: true, products: byId };
 };
 
-// Puts reserved stock back (used when a later step fails).
 const releaseStock = async (reserved) => {
   await Promise.all(
     reserved.map(({ id, qty }) =>
@@ -550,7 +543,6 @@ const releaseStock = async (reserved) => {
   );
 };
 
-// Atomic per-product decrement ("only if stock >= qty")
 const reserveStock = async (items, productMap) => {
   const reserved = [];
 
@@ -613,7 +605,6 @@ const createOrder = async (req, res) => {
       paymentStatus = paymentMethod === 'cod' ? 'pending_upfront' : 'pending';
     }
 
-    // Email is optional (the checkout form marks it optional)
     const requiredFields = {
       customerName,
       phone,
@@ -637,7 +628,6 @@ const createOrder = async (req, res) => {
       return res.status(400).json({ success: false, message: 'Invalid total amount.' });
     }
 
-    // Idempotency: a retry of the SAME order returns the existing order instead of a duplicate
     const idemKey =
       typeof idempotencyKey === 'string' && idempotencyKey.length >= 8 && idempotencyKey.length <= 100
         ? idempotencyKey
@@ -659,14 +649,12 @@ const createOrder = async (req, res) => {
       if (existing) return respondExisting(existing);
     }
 
-    // 1) Validate + merge the items
     const sanitized = sanitizeItems(items);
     if (sanitized.error) {
       return res.status(400).json({ success: false, message: sanitized.error });
     }
     const cleanedItems = sanitized.items;
 
-    // 2) Clean add-ons
     let cleanedAddOns = [];
     if (Array.isArray(addOns)) {
       cleanedAddOns = addOns
@@ -679,7 +667,6 @@ const createOrder = async (req, res) => {
         }));
     }
 
-    // 3) Scheduled delivery (shared validator: valid date, in the future, 9 AM to 9 PM IST)
     let processedScheduledDelivery = null;
     if (scheduledDelivery) {
       const scheduleError = validateSchedule(scheduledDelivery);
@@ -689,13 +676,11 @@ const createOrder = async (req, res) => {
       processedScheduledDelivery = new Date(scheduledDelivery);
     }
 
-    // 4) Check every package is bookable in the selected city with accurate city price
     const availability = await checkAvailability(cleanedItems, address?.city);
     if (!availability.ok) {
       return res.status(availability.status || 409).json({ success: false, message: availability.message });
     }
 
-    // 5) Custom order id
     let customOrderId;
     try {
       const orderNumber = await Counter.getNextSequence('order');
@@ -730,7 +715,6 @@ const createOrder = async (req, res) => {
 
     await newOrder.validate();
 
-    // 5b) Reserve per-city per-day order slot atomically
     let reservedSlot = null;
     if (processedScheduledDelivery && address?.city) {
       try {
@@ -745,21 +729,18 @@ const createOrder = async (req, res) => {
       }
     }
 
-    // 6) Reserve stock for all packages atomically
     const stock = await reserveStock(cleanedItems, availability.products);
     if (!stock.ok) {
       if (reservedSlot) await releaseCitySlot(reservedSlot.city, processedScheduledDelivery);
       return res.status(409).json({ success: false, message: stock.message });
     }
 
-    // 7) Save; if saving fails, give the stock and slot back
     let savedOrder;
     try {
       savedOrder = await newOrder.save();
     } catch (saveErr) {
       await releaseStock(stock.reserved);
       if (reservedSlot) await releaseCitySlot(reservedSlot.city, processedScheduledDelivery);
-      // Two identical requests raced: the unique index stopped the second one
       if (idemKey && saveErr && saveErr.code === 11000) {
         const existing = await Order.findOne({ idempotencyKey: idemKey });
         if (existing) return respondExisting(existing);
@@ -772,7 +753,6 @@ const createOrder = async (req, res) => {
         `phone on saved doc: "${savedOrder.phone}"`
     );
 
-    // 8) Commission logic
     let commission = 0;
     let seller = null;
     if (sellerToken) {
@@ -793,7 +773,7 @@ const createOrder = async (req, res) => {
       }
     }
 
-    // 9) Non-blocking background operations
+    // Non-blocking background operations
     appendOrderToJson(savedOrder).catch((err) => console.error('JSON backup failed:', err));
     sendOrderConfirmationEmail(savedOrder).catch((err) => console.error('Email notification failed:', err));
     sendOrderConfirmationWhatsApp(savedOrder).catch((err) => console.error('WhatsApp notification failed:', err));
@@ -843,7 +823,6 @@ const updateOrderStatus = async (req, res) => {
     if (orderStatus && !ORDER_STATUS_VALUES.includes(orderStatus)) {
       return res.status(400).json({ success: false, message: `Invalid order status: ${JSON.stringify(orderStatus)}.` });
     }
-    // "cancelled" only goes through the cancel endpoint (stock, slots, refunds, notifications)
     if (orderStatus === 'cancelled') {
       return res.status(400).json({ success: false, message: 'Use the cancel action to cancel an order.' });
     }
@@ -859,7 +838,6 @@ const updateOrderStatus = async (req, res) => {
       return res.status(404).json({ success: false, message: 'Order not found.' });
     }
 
-    // A cancelled order's status can never be moved back (payment fields, e.g. "refunded", can still change)
     if (orderStatus && existingOrder.orderStatus === 'cancelled') {
       return res.status(400).json({ success: false, message: 'A cancelled order cannot be changed.' });
     }
@@ -869,7 +847,6 @@ const updateOrderStatus = async (req, res) => {
     if (paymentStatus) updates.paymentStatus = paymentStatus;
     if (paymentMethod) updates.paymentMethod = paymentMethod;
 
-    // Marked fully paid: nothing is left to collect on delivery
     if (paymentStatus === 'completed') {
       updates.remainingAmount = 0;
     }
@@ -877,7 +854,6 @@ const updateOrderStatus = async (req, res) => {
     const hasSlotInfo = existingOrder.address?.city && existingOrder.scheduledDelivery;
     let slotHeld = Boolean(existingOrder.slotReserved);
 
-    // Release the slot on cancel, or when payment is marked failed
     const goingCancelled = orderStatus === 'cancelled' && existingOrder.orderStatus !== 'cancelled';
     const goingFailed = paymentStatus === 'failed' && existingOrder.paymentStatus !== 'failed';
     if ((goingCancelled || goingFailed) && slotHeld && hasSlotInfo) {
@@ -886,7 +862,6 @@ const updateOrderStatus = async (req, res) => {
       slotHeld = false;
     }
 
-    // Failed -> paid again: take the slot back
     if (
       existingOrder.paymentStatus === 'failed' &&
       ['pending', 'pending_upfront', 'completed'].includes(paymentStatus) &&
@@ -905,7 +880,6 @@ const updateOrderStatus = async (req, res) => {
     const paymentChanged = paymentStatus && paymentStatus !== existingOrder.paymentStatus;
     const methodChanged = paymentMethod && paymentMethod !== existingOrder.paymentMethod;
 
-    // Audit trail for payment changes
     const historyEntries = [];
     if (paymentChanged) {
       historyEntries.push({
@@ -932,6 +906,43 @@ const updateOrderStatus = async (req, res) => {
     );
 
     updateOrderInJson(updatedOrder);
+
+    // --- Automated WhatsApp Triggers ---
+    const isNowPaid = ['completed', 'pending_upfront'].includes(updatedOrder.paymentStatus);
+    const wasPaid = ['completed', 'pending_upfront'].includes(existingOrder.paymentStatus);
+    const statusBecameConfirmed =
+      orderStatus === 'confirmed' && existingOrder.orderStatus !== 'confirmed';
+    const paymentBecamePaid = isNowPaid && !wasPaid;
+
+    // 1) Payment status changed to Paid -> send Payment Received WhatsApp
+    if (paymentBecamePaid) {
+      sendPaymentReceivedWhatsApp(updatedOrder).catch((err) =>
+        console.error('Payment received WhatsApp failed:', err)
+      );
+    }
+
+    // 2) Order status is Confirmed AND Payment is Paid -> send Order Confirmation (6 details) WhatsApp
+    if ((statusBecameConfirmed && isNowPaid) || (paymentBecamePaid && updatedOrder.orderStatus === 'confirmed')) {
+      sendOrderConfirmationWhatsApp(updatedOrder).catch((err) =>
+        console.error('Confirmed + Paid WhatsApp failed:', err)
+      );
+    }
+
+    // 3) Order status is Confirmed AND delivery is Today -> send Event Day Reminder (if not already sent)
+    if (
+      updatedOrder.orderStatus === 'confirmed' &&
+      isTodayInIST(updatedOrder.scheduledDelivery) &&
+      !updatedOrder.eventDayReminderSent
+    ) {
+      Order.findOneAndUpdate(
+        { _id: updatedOrder._id, eventDayReminderSent: { $ne: true } },
+        { $set: { eventDayReminderSent: true } }
+      )
+        .then((claimed) => {
+          if (claimed) return sendEventDayReminderWhatsApp(updatedOrder);
+        })
+        .catch((err) => console.error('Event day reminder WhatsApp failed:', err));
+    }
 
     // Notify customer via Email, Push, and WhatsApp whenever orderStatus actually changes
     if (orderStatus && orderStatus !== existingOrder.orderStatus) {
@@ -1015,7 +1026,6 @@ const cancelOrderCore = async (order, { reason, by, allowed }) => {
   );
   if (!cancelled) return null;
 
-  // Unpaid online (PhonePe) orders never took stock, so there is nothing to give back
   const isOnline = ['phonepe', 'online'].includes(String(cancelled.paymentMethod || '').toLowerCase());
   const stockWasTaken = !isOnline || ['completed', 'pending_upfront'].includes(order.paymentStatus);
   if (stockWasTaken) await restoreStock(cancelled.items);
@@ -1035,7 +1045,6 @@ const cancelOrderCore = async (order, { reason, by, allowed }) => {
 
   updateOrderInJson(cancelled);
 
-  // Sends email, emits push/in-app notification, and sends WhatsApp status update
   sendOrderStatusUpdateEmail(cancelled).catch((err) => console.error('Cancel notification failed:', err));
 
   return cancelled;
@@ -1141,7 +1150,7 @@ const customerCancelOrder = async (req, res) => {
   }
 };
 
-// Redesigned order confirmation email
+// Order confirmation email
 async function sendOrderConfirmationEmail(order) {
   const {
     email,
@@ -1160,7 +1169,6 @@ async function sendOrderConfirmationEmail(order) {
     phone,
   } = order;
 
-  // No email on the order (it is optional): nothing to send
   if (!email) return;
 
   const subject = 'Your Order is Confirmed - Decoryy';
@@ -1275,7 +1283,7 @@ async function sendOrderConfirmationEmail(order) {
       : paymentMethod === 'phonepe' || paymentMethod === 'online'
       ? 'Online Payment (PhonePe)'
       : paymentMethod || 'N/A';
-  // NOTE: "pending_upfront" means the upfront part HAS been paid.
+
   const paymentStatusText =
     paymentStatus === 'completed'
       ? 'Paid'
@@ -1463,7 +1471,6 @@ async function sendOrderStatusUpdateEmail(order) {
     </div>
   `;
 
-  // The email is optional on an order: push and WhatsApp above still go out
   if (email && process.env.EMAIL_USER && process.env.EMAIL_PASS) {
     await transporter.sendMail({
       from: `"Decoryy" <${process.env.EMAIL_USER}>`,
@@ -1473,6 +1480,7 @@ async function sendOrderStatusUpdateEmail(order) {
     });
   }
 }
+
 module.exports = {
   createOrder,
   updateOrderStatus,
@@ -1483,6 +1491,9 @@ module.exports = {
   expireAbandonedOnlineOrders,
   sendOrderStatusUpdateEmail,
   sendOrderStatusWhatsApp,
+  sendPaymentReceivedWhatsApp,
+  sendEventDayReminderWhatsApp,
+  sendTodaysEventReminders,
   formatScheduledDelivery,
   adminCancelOrder,
   customerCancelOrder,
