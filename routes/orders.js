@@ -12,9 +12,9 @@ const {
   formatScheduledDelivery,
   adminCancelOrder,
   customerCancelOrder,
-  cleanupFailedOnlineOrder,
+  // getCityPrices,  // uncomment if you added the /prices endpoint from the price fix
 } = require('../controllers/orderController');
-const { adminVerifyPhonePe } = require('../controllers/phonepeController');
+const { adminVerifyPhonePe, abandonOnlinePayment } = require('../controllers/phonepeController');
 const { authenticateToken, isAdmin } = require('../middleware/auth');
 const userAuth = require('../middleware/userAuth');
 
@@ -124,12 +124,16 @@ router.get('/user/history', userAuth, async (req, res) => {
     res.status(500).json({ success: false, message: 'Failed to fetch orders' });
   }
 });
+
 // Create order (COD)
 router.post("/", createOrder);
 
-// Cleanup / rollback an unpaid online order when PhonePe fails or user cancels
-// POST /api/orders/:id/online-failed
-router.post('/:id/online-failed', cleanupFailedOnlineOrder);
+// Live city prices for checkout (only if you added getCityPrices from the price fix)
+// router.post('/prices', getCityPrices);
+
+// User pressed Back / left the PhonePe page: check with PhonePe, then free the slot.
+// POST /api/orders/:id/online-failed   (:id = "MT..." merchant order id or Mongo _id)
+router.post('/:id/online-failed', abandonOnlinePayment);
 
 // Cancel order
 router.patch('/:id/cancel', authenticateToken, isAdmin, adminCancelOrder);

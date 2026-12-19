@@ -538,6 +538,30 @@ async function startServer() {
     startMatchmakingSweep();
     console.log('Matchmaking sweep job started');
 
+    // ─── Safe cleanup of abandoned online payments ───────────────────────────
+    // Every 5 minutes: for unpaid PhonePe drafts older than 25 minutes, ask PhonePe
+    // what happened. Paid -> confirm the order. Failed/never paid -> delete the draft
+    // and free the city slot. PhonePe unreachable -> leave it for the next run.
+    // Set RUN_PAYMENT_CLEANUP=false in .env on any extra instance so only one runs it.
+    if (process.env.RUN_PAYMENT_CLEANUP !== 'false') {
+      const { expireAbandonedOnlineOrders } = require('./controllers/phonepeController');
+      let cleanupRunning = false;
+      const runPaymentCleanup = async () => {
+        if (cleanupRunning) return; // never overlap two runs
+        cleanupRunning = true;
+        try {
+          await expireAbandonedOnlineOrders();
+        } catch (e) {
+          console.error('[Cleanup] run failed:', e.message);
+        } finally {
+          cleanupRunning = false;
+        }
+      };
+      setTimeout(runPaymentCleanup, 30 * 1000);
+      setInterval(runPaymentCleanup, 5 * 60 * 1000);
+      console.log('Abandoned online payment cleanup job started');
+    }
+
     if (process.env.RUN_CAMPAIGN_WORKER !== 'false') {
       require('./workers/campaignWorker')
         .startCampaignWorkers()

@@ -141,6 +141,21 @@ const findOrderByPhonePeIds = (...ids) => {
   return Order.findOne({ $or: orConditions });
 };
 
+// Atomic: flips slotReserved first, so a slot can never be released twice
+// (webhook, status poll, user-return and expiry job can all race each other).
+const releaseSlotHold = async (order) => {
+  if (!order?.address?.city || !order.scheduledDelivery) return;
+  const r = await Order.updateOne(
+    { _id: order._id, slotReserved: true },
+    { $set: { slotReserved: false } }
+  );
+  if (r.modifiedCount === 1) {
+    await releaseCitySlot(order.address.city, order.scheduledDelivery).catch((err) =>
+      console.error('[PhonePe] Failed to release city slot:', err.message)
+    );
+  }
+};
+
 const deleteUnpaidOrderAndReleaseSlot = async (orderId, reason = 'Payment failed or cancelled') => {
   const order = await Order.findOne({
     _id: orderId,
@@ -150,11 +165,7 @@ const deleteUnpaidOrderAndReleaseSlot = async (orderId, reason = 'Payment failed
 
   if (!order) return false;
 
-  if (order.slotReserved && order.address?.city && order.scheduledDelivery) {
-    await releaseCitySlot(order.address.city, order.scheduledDelivery).catch((err) =>
-      console.error('[PhonePe] Failed to release city slot:', err.message)
-    );
-  }
+  await releaseSlotHold(order);
 
   await Order.deleteOne({
     _id: order._id,
@@ -163,6 +174,40 @@ const deleteUnpaidOrderAndReleaseSlot = async (orderId, reason = 'Payment failed
 
   console.log(`[PhonePe] Removed unpaid online order #${order.customOrderId || order._id} (${reason})`);
   return true;
+};
+
+// Returns:
+//   PhonePe data object  -> PhonePe answered (state may be COMPLETED / FAILED / PENDING)
+//   { state: 'NONE' }    -> no payment was ever started for this order
+//   null                 -> PhonePe could not be reached (never delete in this case)
+const lookupPhonePeState = async (order) => {
+  const ids = [
+    ...new Set(
+      [order.phonepeMerchantOrderId, ...(order.phonepeMerchantOrderIds || []), order.transactionId]
+        .filter(Boolean)
+        .map(String)
+    ),
+  ];
+  if (!ids.length) return { state: 'NONE' };
+
+  let found = null;
+  let reached = false;
+  for (const id of ids) {
+    try {
+      const r = await callPhonePe({
+        method: 'get',
+        url: `${pgBase()}/checkout/v2/order/${encodeURIComponent(id)}/status`,
+      });
+      reached = true;
+      if (r?.data?.state === 'COMPLETED') return r.data;
+      if (!found) found = r?.data;
+    } catch (e) {
+      if (e.response?.status === 404) reached = true;
+      else console.error('[PhonePe] status lookup error for', id, e.response?.data || e.message);
+    }
+  }
+  if (!reached) return null;
+  return found || { state: 'NONE' };
 };
 
 const amountMatches = (order, paidPaise) => {
@@ -296,6 +341,7 @@ async function initiatePayment(body) {
         order.orderStatus = 'processing';
       }
 
+      // Retry after the user came back: the slot was freed, so take it again
       if (!order.slotReserved && order.scheduledDelivery && order.address?.city) {
         try {
           await reserveCitySlot(order.address.city, order.scheduledDelivery);
@@ -316,7 +362,10 @@ async function initiatePayment(body) {
 
       const availability = await checkAvailability(cleanedItems, resolvedAddress?.city);
       if (!availability.ok) {
-        return { status: availability.status || 409, body: { success: false, message: availability.message } };
+        return {
+          status: availability.status || 409,
+          body: { success: false, code: availability.code, message: availability.message },
+        };
       }
 
       let reservedSlot = null;
@@ -527,6 +576,7 @@ const processOrderPayment = async (order, phonepeOrderId, req) => {
       claimed.cancelledBy = undefined;
     }
 
+    // If the slot was freed when the user came back and they then paid late, take it again
     if (!claimed.slotReserved && claimed.address?.city && claimed.scheduledDelivery) {
       try {
         await reserveCitySlot(claimed.address.city, claimed.scheduledDelivery);
@@ -827,6 +877,70 @@ exports.getPhonePeStatus = async (req, res) => {
   } catch (error) {
     console.error('PhonePe status check error:', error.response?.data || error.message);
     return res.status(500).json({ success: false, message: 'Failed to check status' });
+  }
+};
+
+// ---------------------------------------------------------------------------
+// User pressed Back / closed the PhonePe page: free the slot (safely)
+// POST /api/orders/:id/online-failed   (:id = merchantOrderId "MT..." or Mongo _id)
+// ---------------------------------------------------------------------------
+exports.abandonOnlinePayment = async (req, res) => {
+  try {
+    const order = await findOrderByPhonePeIds(req.params.id);
+    if (!order) return res.json({ success: true, message: 'Order already removed.' });
+
+    if (['completed', 'pending_upfront'].includes(order.paymentStatus)) {
+      return res.json({ success: true, paid: true });
+    }
+    if (!['phonepe', 'online'].includes(String(order.paymentMethod || '').toLowerCase())) {
+      return res.status(400).json({ success: false, message: 'Not an online payment order.' });
+    }
+
+    const found = await lookupPhonePeState(order);
+
+    if (found?.state === 'COMPLETED' && amountMatches(order, found.amount)) {
+      await processOrderPayment(order, found.orderId, req);
+      return res.json({ success: true, paid: true });
+    }
+    if (found?.state === 'FAILED') {
+      await deleteUnpaidOrderAndReleaseSlot(order._id, 'User returned, payment FAILED');
+      return res.json({ success: true, cleaned: true });
+    }
+
+    // PENDING / unknown: free the slot but keep the draft in case a late payment lands.
+    // processOrderPayment re-reserves the slot if that happens.
+    await releaseSlotHold(order);
+    return res.json({ success: true, released: true });
+  } catch (err) {
+    console.error('abandonOnlinePayment error:', err);
+    return res.status(500).json({ success: false, message: 'Could not release the slot.' });
+  }
+};
+
+// ---------------------------------------------------------------------------
+// Safe expiry job: checks PhonePe before deleting anything.
+// Schedule every ~5 minutes (see server.js snippet).
+// ---------------------------------------------------------------------------
+exports.expireAbandonedOnlineOrders = async (maxAgeMinutes = 25) => {
+  try {
+    const cutoff = new Date(Date.now() - maxAgeMinutes * 60 * 1000);
+    const abandoned = await Order.find({
+      paymentMethod: { $in: ['phonepe', 'online'] },
+      paymentStatus: { $in: ['pending', 'processing', 'failed'] },
+      createdAt: { $lt: cutoff },
+    }).limit(50);
+
+    for (const order of abandoned) {
+      const found = await lookupPhonePeState(order);
+      if (found === null) continue; // cannot verify, try again next run
+      if (found.state === 'COMPLETED' && amountMatches(order, found.amount)) {
+        await processOrderPayment(order, found.orderId);
+        continue;
+      }
+      await deleteUnpaidOrderAndReleaseSlot(order._id, 'Expired abandoned online payment');
+    }
+  } catch (err) {
+    console.error('[Cleanup] Error expiring abandoned online orders:', err.message);
   }
 };
 
